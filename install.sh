@@ -585,7 +585,6 @@ agent_enroll() {
         return 1
     fi
 
-    info "Create an agent at https://hle.world/dashboard and copy its token."
     info "The token is shown only once."
     # `hle agent enroll` prompts (with echo off) and validates; bind its stdin
     # to the terminal so it works under `curl ... | sh`.
@@ -602,6 +601,16 @@ agent_install_service() {
     # resolve the binary first and name it by absolute path when escalating.
     HLE_BIN=$(command -v hle)
 
+    # Under `sudo sh` the installer itself is root and SUDO_USER still names
+    # the caller, so the CLI's hardening (#239/#281) would switch the service
+    # to that user. But this run created the versioned layout and token as
+    # root, in root's home: the sudo user could neither execute the binary nor
+    # read the token. Say explicitly that root is the user for this unit.
+    RUN_AS=""
+    if [ "$(id -u)" -eq 0 ] && [ "$SERVICE_SCOPE" != "--user" ]; then
+        RUN_AS="--run-as root"
+    fi
+
     if [ "$SERVICE_SCOPE" = "--system" ] && [ "$(id -u)" -ne 0 ]; then
         # --system as a normal user has to write /etc/systemd/system, which
         # needs root. Escalate here rather than fail and tell the user to run a
@@ -614,8 +623,8 @@ agent_install_service() {
     else
         # Scope is auto-detected by the CLI (root -> system, otherwise per-user)
         # unless the caller pinned it with --user / --system.
-        # shellcheck disable=SC2086  # SERVICE_SCOPE is intentionally unquoted (may be empty)
-        if hle daemon install agent $SERVICE_SCOPE; then
+        # shellcheck disable=SC2086  # SERVICE_SCOPE and RUN_AS are intentionally unquoted
+        if hle daemon install agent $SERVICE_SCOPE $RUN_AS; then
             return 0
         fi
     fi
@@ -623,6 +632,43 @@ agent_install_service() {
     warn "Could not install the service automatically."
     warn "Install it manually with: sudo $HLE_BIN daemon install agent --system"
     warn "Or just run the agent in the foreground: hle agent run"
+    return 1
+}
+
+# `systemctl restart` reports success when the process starts and exits a
+# second later. A service handed to a user who cannot run the binary, or one
+# with no token, then crash-loops while the installer prints "Agent is set up."
+# Poll the unit, and show its log when it is not actually up.
+agent_verify_service() {
+    [ "$INSTALL_SERVICE" -eq 1 ] || return 0
+    [ "$OS" = "linux" ] || return 0
+    command -v systemctl >/dev/null 2>&1 || return 0
+
+    # --user when pinned, or auto-detected from a non-root caller. Root's auto
+    # scope is system-wide.
+    if [ "$SERVICE_SCOPE" = "--system" ]; then
+        SCOPE_FLAG=""
+    elif [ "$SERVICE_SCOPE" = "--user" ] || [ "$(id -u)" -ne 0 ]; then
+        SCOPE_FLAG="--user"
+    else
+        SCOPE_FLAG=""
+    fi
+
+    TRIES=0
+    while [ "$TRIES" -lt 10 ]; do
+        # shellcheck disable=SC2086  # SCOPE_FLAG may be empty
+        if [ "$(systemctl $SCOPE_FLAG is-active hle-agent 2>/dev/null)" = "active" ]; then
+            return 0
+        fi
+        sleep 1
+        TRIES=$((TRIES + 1))
+    done
+
+    error "hle-agent is not running after install. Recent log:"
+    # shellcheck disable=SC2086  # SCOPE_FLAG may be empty
+    journalctl $SCOPE_FLAG -u hle-agent -n 20 --no-pager 2>&1 | while IFS= read -r line; do
+        error "$line"
+    done
     return 1
 }
 
@@ -654,9 +700,9 @@ setup_agent() {
     success "Agent enrolled."
 
     agent_install_service || exit 1
+    agent_verify_service || exit 1
 
     success "Agent is set up."
-    info "Add endpoints at https://hle.world/dashboard — the agent picks them up in seconds."
     info "Check on it with: hle daemon status agent"
 }
 

@@ -229,6 +229,63 @@ def find_hle_path() -> str:
     return "hle"
 
 
+def _user_can_execute(path: Path, user: str) -> bool:
+    """Whether *user* can search to and execute *path*.
+
+    A system unit handed to ``SUDO_USER`` only works when that account can
+    actually reach the binary: every ancestor directory must be searchable and
+    the file itself executable. ``/root`` is ``drwx------``, so under
+    ``sudo sh`` — where the installer's layout and token land in root's home —
+    the sudo user fails on the first directory.
+
+    ``True`` when the answer cannot be determined: ``pwd``/``grp`` are absent
+    (Windows), the account is unknown here, or a path cannot be stat'ed.
+    Callers use this only to decide whether switching to the user is safe, so
+    "cannot tell" keeps their previous behaviour.
+    """
+    try:
+        import grp
+        import pwd
+    except ImportError:  # pragma: no cover - Windows
+        return True
+    try:
+        account = pwd.getpwnam(user)
+    except (KeyError, OSError):
+        return True
+    uid = getattr(account, "pw_uid", None)
+    gid = getattr(account, "pw_gid", None)
+    if uid is None or gid is None:
+        return True
+    # root ignores the permission bits entirely.
+    if uid == 0:
+        return True
+    try:
+        target = path.resolve()
+    except OSError:
+        return True
+
+    def permitted(info: Any, owner_bit: int, group_bit: int, other_bit: int) -> bool:
+        if info.st_uid == uid:
+            return bool(info.st_mode & owner_bit)
+        if info.st_gid == gid:
+            return bool(info.st_mode & group_bit)
+        try:
+            in_group = user in grp.getgrgid(info.st_gid).gr_mem
+        except (KeyError, OSError):
+            in_group = False
+        return bool(info.st_mode & (group_bit if in_group else other_bit))
+
+    # Every ancestor must be searchable; the file itself must be executable.
+    for entry in (*target.parents, target):
+        try:
+            info = os.stat(entry)
+        except OSError:
+            return True
+        if not permitted(info, stat.S_IXUSR, stat.S_IXGRP, stat.S_IXOTH):
+            return False
+    return True
+
+
 def _invoking_user() -> str | None:
     """The real user behind ``sudo``, or ``None`` when there is not one.
 
@@ -238,11 +295,22 @@ def _invoking_user() -> str | None:
     running as that user could replace what root runs on the next restart.
     ``SUDO_USER`` names the caller; using it keeps the service running as the
     user who owns the tree it executes.
+
+    That hardening exists so root does not execute from the user's writable
+    tree. When the binary is in a tree only root can reach — the installer run
+    under ``sudo sh`` puts it in ``/root/.local/share/hle`` — root running it
+    is safe, and the sudo user could not run it anyway. Keep root then.
     """
     if not hasattr(os, "geteuid") or os.geteuid() != 0:
         return None
     name = os.environ.get("SUDO_USER") or ""
-    return name if name and name != "root" else None
+    if not name or name == "root":
+        return None
+    try:
+        hle_path = find_hle_path()
+    except Exception:  # noqa: BLE001 — keep the old behaviour
+        return name
+    return name if _user_can_execute(Path(hle_path), name) else None
 
 
 def _system_run_as(run_as: str | None, user_mode: bool, *, harden: bool) -> str | None:
@@ -2524,6 +2592,21 @@ def install(
     # account as the unit's User=, which under sudo is not the installer's HOME.
     run_as_user = _system_run_as(run_as, user_mode, harden=True)
     agent_config = _agent_config_for(run_as_user, user_mode) if agent_mode else None
+    # A system unit runs as run_as_user, so that account has to be able to
+    # reach and execute the binary. Refuse before writing anything: the unit
+    # would otherwise be installed, "start", and crash-loop somewhere the
+    # installer could not see.
+    if not user_mode and run_as_user:
+        exec_path = find_hle_path()
+        if not _user_can_execute(Path(exec_path), run_as_user):
+            raise UsageError(
+                f"Cannot run the service as {run_as_user}: {exec_path} is not executable by "
+                "that user.",
+                hint=(
+                    "Run it as root with --run-as root, or install the client as "
+                    f"{run_as_user} so that user can execute it."
+                ),
+            )
     if agent_mode and not Path(str(agent_config)).exists():
         console.print(
             f"[yellow]No agent token at {agent_config}.[/yellow] "
