@@ -1011,9 +1011,7 @@ def _fake_account(monkeypatch, *, uid: int = 1000, gid: int = 1000, name: str = 
     monkeypatch.setattr(
         pwd,
         "getpwnam",
-        lambda user: SimpleNamespace(
-            pw_name=name, pw_uid=uid, pw_gid=gid, pw_dir=f"/home/{user}"
-        ),
+        lambda user: SimpleNamespace(pw_name=name, pw_uid=uid, pw_gid=gid, pw_dir=f"/home/{user}"),
     )
 
 
