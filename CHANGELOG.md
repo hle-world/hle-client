@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- Installer: `curl … | sudo sh -s -- --agent` now installs a working agent
+  service (it ran as the sudo user against root's install and token, and never
+  started); the installer verifies the service is active before reporting
+  success.
+
 ### Added
 
 - `AgentClient` accepts `extra_capabilities` so an embedder can advertise

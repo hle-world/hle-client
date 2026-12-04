@@ -615,7 +615,22 @@ class TestAgentServiceEscalates:
             tmp_path, scope="--system", uid="0", sudo_installed=True
         )
         assert result.returncode == 0, result.stderr
-        assert logged.strip() == "hle daemon install agent --system"
+        # Root's install and token live in root's home, not SUDO_USER's.
+        assert logged.strip() == "hle daemon install agent --system --run-as root"
+
+    def test_root_auto_scope_also_names_root(self, tmp_path):
+        result, logged = _run_agent_install_service(
+            tmp_path, scope="", uid="0", sudo_installed=True
+        )
+        assert result.returncode == 0, result.stderr
+        assert logged.strip() == "hle daemon install agent --run-as root"
+
+    def test_root_user_scope_keeps_no_run_as(self, tmp_path):
+        result, logged = _run_agent_install_service(
+            tmp_path, scope="--user", uid="0", sudo_installed=True
+        )
+        assert result.returncode == 0, result.stderr
+        assert logged.strip() == "hle daemon install agent --user"
 
     def test_user_scope_is_not_escalated(self, tmp_path):
         result, logged = _run_agent_install_service(

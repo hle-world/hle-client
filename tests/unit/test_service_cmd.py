@@ -1006,6 +1006,144 @@ class TestLaunchdInstallRestartsARunningService:
         assert calls[-1] == ("kickstart", "-k", "system/world.hle.agent")
 
 
+def _fake_account(monkeypatch, *, uid: int = 1000, gid: int = 1000, name: str = "ian") -> None:
+    pwd = pytest.importorskip("pwd")
+    monkeypatch.setattr(
+        pwd,
+        "getpwnam",
+        lambda user: SimpleNamespace(
+            pw_name=name, pw_uid=uid, pw_gid=gid, pw_dir=f"/home/{user}"
+        ),
+    )
+
+
+def _fake_path_modes(
+    monkeypatch,
+    *,
+    target: Path,
+    directory: int,
+    executable: int,
+    owner: int = 2000,
+    group: int = 2000,
+) -> Path:
+    """Stat every path with an owner/permission the test can reason about."""
+    resolved = target.resolve()
+
+    def fake(path, *args, **kwargs):
+        mode = executable if Path(path) == resolved else directory
+        return SimpleNamespace(st_mode=mode, st_uid=owner, st_gid=group)
+
+    monkeypatch.setattr(service_cmd.os, "stat", fake)
+    return resolved
+
+
+class TestUserCanExecute:
+    """A system service may only be handed to a user who can run the binary.
+
+    Under `sudo sh` the installer runs as root, so the layout and token are in
+    root's home. `/root` is 0700: the sudo user cannot search to the binary,
+    and switching the unit to that user made it crash-loop forever.
+    """
+
+    @staticmethod
+    def _tree(tmp_path: Path) -> Path:
+        exe = tmp_path / "root" / ".local" / "share" / "hle" / "current" / "bin" / "hle"
+        exe.parent.mkdir(parents=True)
+        exe.write_text("#!/bin/sh\n")
+        exe.chmod(0o755)
+        return exe
+
+    def test_a_0700_ancestor_blocks_the_sudo_user(self, tmp_path, monkeypatch):
+        exe = self._tree(tmp_path)
+        _fake_account(monkeypatch)
+        _fake_path_modes(monkeypatch, target=exe, directory=0o040700, executable=0o100755)
+        assert service_cmd._user_can_execute(exe, "ian") is False
+
+    def test_a_0755_tree_is_executable(self, tmp_path, monkeypatch):
+        exe = self._tree(tmp_path)
+        _fake_account(monkeypatch)
+        _fake_path_modes(monkeypatch, target=exe, directory=0o040755, executable=0o100755)
+        assert service_cmd._user_can_execute(exe, "ian") is True
+
+    def test_the_file_itself_must_be_executable(self, tmp_path, monkeypatch):
+        exe = self._tree(tmp_path)
+        _fake_account(monkeypatch)
+        _fake_path_modes(monkeypatch, target=exe, directory=0o040755, executable=0o100644)
+        assert service_cmd._user_can_execute(exe, "ian") is False
+
+    def test_root_can_always_execute_it(self, tmp_path, monkeypatch):
+        exe = self._tree(tmp_path)
+        _fake_account(monkeypatch, uid=0, gid=0, name="root")
+        _fake_path_modes(monkeypatch, target=exe, directory=0o040700, executable=0o100700)
+        assert service_cmd._user_can_execute(exe, "root") is True
+
+    def test_a_member_of_the_files_group_uses_the_group_bit(self, tmp_path, monkeypatch):
+        exe = self._tree(tmp_path)
+        grp = pytest.importorskip("grp")
+        _fake_account(monkeypatch)
+        monkeypatch.setattr(grp, "getgrgid", lambda gid: SimpleNamespace(gr_mem=["ian"]))
+        _fake_path_modes(
+            monkeypatch,
+            target=exe,
+            directory=0o040750,
+            executable=0o100750,
+            group=4000,
+        )
+        assert service_cmd._user_can_execute(exe, "ian") is True
+
+
+class TestInvokingUserKeepsRootForAnUnreachableInstall:
+    """`sudo sh` keeps SUDO_USER set, but root's tree is not that user's."""
+
+    @staticmethod
+    def _tree(tmp_path: Path) -> Path:
+        exe = tmp_path / "root" / ".local" / "share" / "hle" / "current" / "bin" / "hle"
+        exe.parent.mkdir(parents=True)
+        exe.write_text("#!/bin/sh\n")
+        exe.chmod(0o755)
+        return exe
+
+    def _sudo(self, exe: Path, monkeypatch) -> None:
+        monkeypatch.setattr(service_cmd.os, "geteuid", lambda: 0)
+        monkeypatch.setenv("SUDO_USER", "ian")
+        monkeypatch.setattr(service_cmd, "find_hle_path", lambda: str(exe))
+
+    def test_a_binary_the_sudo_user_cannot_reach_keeps_root(self, tmp_path, monkeypatch):
+        exe = self._tree(tmp_path)
+        self._sudo(exe, monkeypatch)
+        _fake_account(monkeypatch)
+        _fake_path_modes(monkeypatch, target=exe, directory=0o040700, executable=0o100755)
+        assert service_cmd._invoking_user() is None
+
+    def test_an_executable_binary_switches_to_the_sudo_user(self, tmp_path, monkeypatch):
+        exe = self._tree(tmp_path)
+        self._sudo(exe, monkeypatch)
+        _fake_account(monkeypatch)
+        _fake_path_modes(monkeypatch, target=exe, directory=0o040755, executable=0o100755)
+        assert service_cmd._invoking_user() == "ian"
+
+
+class TestInstallRefusesAnUnreachableRunAs:
+    def test_a_system_agent_for_a_user_who_cannot_execute_is_refused(self, tmp_path, monkeypatch):
+        system_dir = tmp_path / "system"
+        system_dir.mkdir()
+        monkeypatch.setattr(service_cmd, "_SYSTEM_UNIT_DIR", system_dir)
+        monkeypatch.setattr(service_cmd, "_require_supported", lambda: "linux")
+        monkeypatch.setattr(
+            service_cmd, "find_hle_path", lambda: "/root/.local/share/hle/current/bin/hle"
+        )
+        monkeypatch.setattr(service_cmd, "_user_can_execute", lambda path, user: False)
+
+        result = CliRunner().invoke(
+            main,
+            ["daemon", "install", "agent", "--system", "--run-as", "ian", "--no-start"],
+        )
+
+        assert result.exit_code == 2, result.output
+        assert "not executable" in result.output
+        assert not (system_dir / unit_name(AGENT_LABEL, None)).exists()
+
+
 class TestSystemServiceOwnership:
     """A root unit must not execute from the invoking user's writable layout.
 
