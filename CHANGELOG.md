@@ -1,19 +1,25 @@
 # Changelog
 
-## Unreleased
+## v2612.1 — 2026-12-04
 
 ### Fixed
 
 - Installer: `curl … | sudo sh -s -- --agent` now installs a working agent
   service (it ran as the sudo user against root's install and token, and never
   started); the installer verifies the service is active before reporting
-  success.
+  success (#300).
+- `hle daemon install` refuses to write a system service for a user who cannot
+  execute the `hle` binary, instead of installing one that crash-loops.
 
 ### Added
 
 - `AgentClient` accepts `extra_capabilities` so an embedder can advertise
   additional hello capabilities without replacing hle-client's internal
   classes (hle-client#292).
+- The relay can tune a tunnel's streaming settings (read size, flush delay,
+  memory budgets); nothing changes unless the relay opts in (#295).
+- `hle expose` reaches a relay on the same machine over plain `ws://` when the
+  server URL is an `http://` loopback URL (#296).
 
 ## v2611.4 — 2026-11-18
 
