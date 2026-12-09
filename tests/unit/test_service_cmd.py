@@ -984,6 +984,7 @@ class TestLaunchdInstallRestartsARunningService:
         monkeypatch.setattr(service_cmd, "_launchd_log_dir", lambda user_mode: str(tmp_path))
         monkeypatch.setattr(service_cmd, "find_hle_path", lambda: "/usr/bin/hle")
         monkeypatch.setattr(service_cmd, "_launchctl", fake)
+        monkeypatch.setattr(service_cmd, "_prepare_launchd_logs", lambda *a: None)
         monkeypatch.setattr(service_cmd.getpass, "getuser", lambda: "u")
         service_cmd._launchd_install(
             label="agent",
@@ -1004,6 +1005,56 @@ class TestLaunchdInstallRestartsARunningService:
     def test_a_system_daemon_is_kickstarted_in_the_system_domain(self, tmp_path, monkeypatch):
         calls = self._install(tmp_path, monkeypatch, user_mode=False)
         assert calls[-1] == ("kickstart", "-k", "system/world.hle.agent")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="launchd logs need POSIX ownership")
+class TestLaunchdLogsBelongToTheServiceUser:
+    """launchd opens the log files as UserName, who cannot create them in /var/log.
+
+    A missing or root-owned log made the job exit 78 before hle ever ran.
+    """
+
+    def _install(self, tmp_path, monkeypatch, *, user_mode=False, uid=4242):
+        owners: list[tuple[int, int]] = []
+        pwd = pytest.importorskip("pwd")
+        monkeypatch.setattr(pwd, "getpwnam", lambda user: SimpleNamespace(pw_uid=uid))
+        monkeypatch.setattr(service_cmd.os, "fchown", lambda fd, u, g: owners.append((u, g)))
+        monkeypatch.setattr(service_cmd, "_launchd_dir", lambda user_mode: tmp_path)
+        monkeypatch.setattr(service_cmd, "_launchd_log_dir", lambda user_mode: str(tmp_path))
+        monkeypatch.setattr(service_cmd, "find_hle_path", lambda: "/usr/bin/hle")
+        service_cmd._launchd_install(
+            label="agent",
+            run_args=["agent", "run"],
+            name=None,
+            user_mode=user_mode,
+            run_as=None if user_mode else "ian",
+            start=False,
+        )
+        return owners
+
+    def test_both_logs_are_created_for_that_user(self, tmp_path, monkeypatch):
+        owners = self._install(tmp_path, monkeypatch)
+        assert owners == [(4242, -1), (4242, -1)]
+        plist = (tmp_path / "world.hle.agent.plist").read_text()
+        for log in (tmp_path / "agent.log", tmp_path / "agent.err.log"):
+            assert log.exists()
+            assert f"<string>{log}</string>" in plist
+
+    def test_an_existing_log_keeps_its_content(self, tmp_path, monkeypatch):
+        (tmp_path / "agent.log").write_text("old line\n")
+        self._install(tmp_path, monkeypatch)
+        assert (tmp_path / "agent.log").read_text() == "old line\n"
+
+    def test_a_symlinked_log_is_refused(self, tmp_path, monkeypatch):
+        (tmp_path / "target").write_text("x")
+        (tmp_path / "agent.log").symlink_to(tmp_path / "target")
+        with pytest.raises(HleError, match="log file"):
+            self._install(tmp_path, monkeypatch)
+        assert not (tmp_path / "world.hle.agent.plist").exists()
+
+    def test_a_per_user_agent_is_left_to_launchd(self, tmp_path, monkeypatch):
+        assert self._install(tmp_path, monkeypatch, user_mode=True) == []
+        assert not (tmp_path / "agent.log").exists()
 
 
 def _fake_account(monkeypatch, *, uid: int = 1000, gid: int = 1000, name: str = "ian") -> None:

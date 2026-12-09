@@ -1170,8 +1170,7 @@ def render_launchd_plist(
     else:
         prog = [hle_path, *run_args]
     prog_xml = "\n".join(f"        <string>{_xml_escape(a)}</string>" for a in prog)
-    out_log = f"{log_dir.rstrip('/')}/{label}.log"
-    err_log = f"{log_dir.rstrip('/')}/{label}.err.log"
+    out_log, err_log = _launchd_log_paths(log_dir, label)
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
@@ -1239,6 +1238,46 @@ def _launchd_log_dir(user_mode: bool) -> str:
     return "/var/log"
 
 
+def _launchd_log_paths(log_dir: str, label: str) -> tuple[str, str]:
+    """Where a job's stdout and stderr go."""
+    base = f"{log_dir.rstrip('/')}/{label}"
+    return f"{base}.log", f"{base}.err.log"
+
+
+def _prepare_launchd_logs(log_dir: str, label: str, run_as_user: str) -> None:
+    """Create a system daemon's log files, owned by the user it runs as.
+
+    launchd opens StandardOutPath/StandardErrorPath *as* ``UserName``, and only
+    root can create files in /var/log. Without this the job never starts: it
+    exits 78 (EX_CONFIG) before hle runs, so there is no log to explain it.
+    Existing logs keep their content and get the right owner.
+    """
+    import pwd  # POSIX only; this module is also imported on Windows
+
+    try:
+        uid = pwd.getpwnam(run_as_user).pw_uid
+    except KeyError:
+        raise HleError(
+            f"Cannot run the service as {run_as_user}: no such user.",
+            hint="Pass --run-as with an existing local user.",
+        ) from None
+    for log in _launchd_log_paths(log_dir, label):
+        # Usually runs as root: never follow a link to someone else's file.
+        try:
+            fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+            try:
+                os.fchown(fd, uid, -1)
+            finally:
+                os.close(fd)
+        except PermissionError:
+            raise HleError(
+                f"Permission denied preparing {log}.",
+                hint="Re-run with sudo, or use --user for a per-user agent.",
+            ) from None
+        except OSError as exc:
+            raise HleError(f"Could not prepare the log file {log}: {exc}") from None
+
+
 def _launchd_install(
     *,
     label: str,
@@ -1259,19 +1298,22 @@ def _launchd_install(
     _refuse_root_service_from_writable_tree(hle_path, run_as_user, user_mode, harden=harden)
     plabel = launchd_label(label, name)
     env_path = _env_file_path(label=label, name=name, user_mode=user_mode)
+    log_dir = _launchd_log_dir(user_mode)
     plist = render_launchd_plist(
         label=label,
         plist_label=plabel,
         hle_path=hle_path,
         run_args=run_args,
         run_as_user=run_as_user,
-        log_dir=_launchd_log_dir(user_mode),
+        log_dir=log_dir,
         agent_config=agent_config,
         env=env,
         env_file=str(env_path),
         spec=spec,
     )
     path = _launchd_dir(user_mode) / f"{plabel}.plist"
+    if run_as_user:
+        _prepare_launchd_logs(log_dir, label, run_as_user)
     try:
         if env:
             # Before the plist, so launchd never loads a job whose file is missing.

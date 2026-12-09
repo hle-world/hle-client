@@ -141,6 +141,7 @@ class TestAgentUnits:
     def test_launchd_keeps_alive_from_current(self, tmp_path, monkeypatch):
         monkeypatch.setattr(service_cmd, "_launchd_dir", lambda user_mode: tmp_path)
         monkeypatch.setattr(service_cmd, "_launchd_log_dir", lambda user_mode: str(tmp_path))
+        monkeypatch.setattr(service_cmd, "_prepare_launchd_logs", lambda *a: None)
         monkeypatch.setattr(service_cmd, "find_hle_path", lambda: self.CURRENT)
         service_cmd._install_from_spec(self._spec("on-failure"), plat="darwin", start=False)
         (plist,) = tmp_path.glob("*.plist")
