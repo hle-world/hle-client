@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Home Assistant add-on discovery found nothing on real installs: it listed
+  add-ons through a Supervisor call the add-on is not allowed to make.
+
 ## v2612.3 — 2026-12-10
 
 ### Added

@@ -8,9 +8,12 @@ otherwise the container-side TCP port from ``network`` (never the host mapping).
 
 from __future__ import annotations
 
+import logging
+
 import httpx
 import pytest
 
+from hle_client.discovery import homeassistant
 from hle_client.discovery.homeassistant import (
     CORE_ADDRESS,
     CORE_PORT,
@@ -19,11 +22,12 @@ from hle_client.discovery.homeassistant import (
 
 SELF_SLUG = "local_hle"
 
+# ``/supervisor/info`` entries carry no ``installed`` key; the provider's
+# default treats a missing one as installed.
 JELLYFIN = {
     "slug": "a0d7b954_jellyfin",
     "name": "Jellyfin",
     "version": "10.9.11",
-    "installed": True,
     "state": "started",
 }
 JELLYFIN_INFO = {
@@ -42,7 +46,6 @@ INGRESS_ONLY = {
     "slug": "core_ingress_only",
     "name": "Ingress Only",
     "version": "1.0.0",
-    "installed": True,
     "state": "started",
 }
 INGRESS_ONLY_INFO = {
@@ -59,7 +62,6 @@ MOSQUITTO = {
     "slug": "core_mosquitto",
     "name": "Mosquitto broker",
     "version": "6.4.1",
-    "installed": True,
     "state": "started",
 }
 MOSQUITTO_INFO = {
@@ -74,7 +76,6 @@ NODE_RED = {
     "slug": "local_node_red",
     "name": "Node-RED",
     "version": "19.0.2",
-    "installed": True,
     "state": "started",
 }
 NODE_RED_INFO = {
@@ -101,9 +102,13 @@ class Supervisor:
             return httpx.Response(self.status, json={})
 
         path = request.url.path
-        if path == "/addons":
+        if path == "/supervisor/info":
             # The real Supervisor wraps every reply: {"result": "ok", "data": {...}}.
             return httpx.Response(200, json={"result": "ok", "data": {"addons": self.addons}})
+        if path == "/addons":
+            # The add-on's ``hassio_api`` role may not read the bare collection;
+            # the provider must list add-ons through /supervisor/info instead.
+            return httpx.Response(403, json={})
         if path == "/addons/self/info":
             return httpx.Response(200, json={"data": {"slug": self.self_slug}})
 
@@ -153,6 +158,17 @@ async def test_scan_sends_the_supervisor_token(token):
     await scan(supervisor)
 
     assert all(r.headers["Authorization"] == f"Bearer {token}" for r in supervisor.requests)
+
+
+async def test_list_comes_from_supervisor_info_not_the_addons_collection(token):
+    supervisor = Supervisor(addons=[JELLYFIN], infos={JELLYFIN["slug"]: JELLYFIN_INFO})
+    services = await scan(supervisor)
+
+    paths = [r.url.path for r in supervisor.requests]
+    assert "/supervisor/info" in paths
+    # The bare collection answers 403 to this add-on's role; it must not be used.
+    assert "/addons" not in paths
+    assert [s.id for s in services] == ["core", JELLYFIN["slug"]]
 
 
 async def test_webui_template_port_wins_over_ingress(token):
@@ -232,7 +248,18 @@ async def test_one_failing_addon_info_does_not_hide_the_others(token):
     assert [s.id for s in services] == ["core", MOSQUITTO["slug"]]
 
 
-async def test_forbidden_returns_empty_without_raising(token):
+async def test_forbidden_listing_returns_core_and_warns_once(token, caplog, monkeypatch):
+    # The warning is once per process; start this test from a clean slate.
+    monkeypatch.setattr(homeassistant, "_scan_failure_warned", False)
     supervisor = Supervisor(status=403)
 
-    assert await scan(supervisor) == []
+    with caplog.at_level(logging.WARNING, logger="hle_client.discovery.homeassistant"):
+        assert [s.id for s in await scan(supervisor)] == ["core"]
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert "refused /supervisor/info (403)" in warnings[0].getMessage()
+
+        # A later failure stays at DEBUG: no new warning.
+        caplog.clear()
+        assert [s.id for s in await scan(supervisor)] == ["core"]
+        assert not [r for r in caplog.records if r.levelno == logging.WARNING]
