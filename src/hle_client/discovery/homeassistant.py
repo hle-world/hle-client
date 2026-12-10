@@ -27,9 +27,14 @@ from hle_common.discovery import DiscoveredService
 logger = logging.getLogger(__name__)
 
 SUPERVISOR_URL = "http://supervisor"
-# Kept well inside SCAN_TIMEOUT: the /addons and self lookups run concurrently,
-# then every add-on's info does too, so the whole scan is at most two timeouts.
+# Kept well inside SCAN_TIMEOUT: the supervisor-info and self lookups run
+# concurrently, then every add-on's info does too, so the whole scan is at most
+# two timeouts.
 REQUEST_TIMEOUT = SCAN_TIMEOUT / 3
+
+# Whether a failed scan has already been reported at WARNING. A scan runs
+# often, so only the first failure is worth an operator's attention.
+_scan_failure_warned = False
 
 CORE_ID = "core"
 CORE_NAME = "Home Assistant"
@@ -57,8 +62,9 @@ class HomeAssistantProvider:
 
     def available(self) -> bool:
         # No network call: the token's presence is enough to know we are in the
-        # add-on container. A token that turns out to be rejected makes scan()
-        # return nothing rather than reporting a broken environment.
+        # add-on container. A token that turns out to be rejected still leaves
+        # Home Assistant core reachable, so scan() reports that rather than a
+        # broken environment.
         return bool(self._token())
 
     def _token(self) -> str:
@@ -86,23 +92,29 @@ class HomeAssistantProvider:
             async with httpx.AsyncClient(**client_kwargs) as client:
                 return await self._scan(client)
         except Exception as exc:  # noqa: BLE001 — a broken Supervisor must not break the agent
-            # One line: a missing `hassio_api` permission produces a 403 here,
-            # and the operator needs to know why nothing was reported.
-            logger.debug("Discovery: Home Assistant Supervisor scan failed: %s", exc)
-            return []
+            _log_scan_failure(exc)
+            # A Supervisor call the add-on may not make (a missing
+            # `hassio_api` permission, a 403) hides the add-on list, but Home
+            # Assistant core is dialled directly and is still reachable.
+            return [_core_service()]
 
     async def _scan(self, client: httpx.AsyncClient) -> list[DiscoveredService]:
         # The two discovery calls are independent; running them together keeps
         # the scan inside one request timeout.
-        addons_resp, self_resp = await asyncio.gather(
-            client.get(self._url("/addons")),
+        info_resp, self_resp = await asyncio.gather(
+            client.get(self._url("/supervisor/info")),
             client.get(self._url("/addons/self/info")),
         )
-        addons_resp.raise_for_status()
+        info_resp.raise_for_status()
         self_resp.raise_for_status()
 
         # Every Supervisor reply is wrapped: {"result": "ok", "data": {...}}.
-        addons = (addons_resp.json().get("data") or {}).get("addons") or []
+        # ``/supervisor/info`` lists the installed add-ons. Unlike the bare
+        # ``/addons`` collection it is readable with the add-on's own
+        # ``hassio_api`` permission: the ``homeassistant`` role may call any
+        # ``/<something>/info`` but not the collection. Its entries carry no
+        # ``installed`` key, which the default below accounts for.
+        addons = (info_resp.json().get("data") or {}).get("addons") or []
         self_slug = _slug(self_resp.json().get("data") or {})
 
         candidates = [
@@ -130,6 +142,30 @@ class HomeAssistantProvider:
             if service is not None:
                 services.append(service)
         return services
+
+
+def _log_scan_failure(exc: Exception) -> None:
+    """Report the first Supervisor failure loudly; later ones stay at DEBUG.
+
+    A rejected call is usually a missing ``hassio_api`` permission, which the
+    operator can only fix if they are told — naming the path and status points
+    straight at it. The warning is emitted once per process: a scan runs often
+    enough that repeating it would flood the log.
+    """
+    global _scan_failure_warned
+    if _scan_failure_warned:
+        logger.debug("Discovery: Home Assistant Supervisor scan failed: %s", exc)
+        return
+    _scan_failure_warned = True
+    if isinstance(exc, httpx.HTTPStatusError):
+        logger.warning(
+            "Discovery: Home Assistant Supervisor refused %s (%d); "
+            "check the add-on's hassio_api permission",
+            exc.request.url.path,
+            exc.response.status_code,
+        )
+    else:
+        logger.warning("Discovery: Home Assistant Supervisor scan failed: %s", exc)
 
 
 def _core_service() -> DiscoveredService:
