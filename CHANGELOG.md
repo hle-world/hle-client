@@ -14,6 +14,12 @@
   or `--run-as`) now starts. Its log files in `/var/log` are created for that
   user; before, launchd could not open them and the job exited with code 78.
 
+### Added
+
+- Discovery: an agent running as the Home Assistant add-on now reports Home
+  Assistant and its started add-ons in the dashboard's Discovered tab, so they
+  can be exposed with one click (#309).
+
 ## v2612.1 — 2026-12-04
 
 ### Fixed

@@ -1,0 +1,203 @@
+"""Home Assistant discovery through the Supervisor API.
+
+The provider runs only inside the HA add-on, so these tests stand in a
+``httpx.MockTransport`` for ``http://supervisor`` and never touch a real
+Supervisor. They pin the address choices: an ingress add-on's ``ingress_port``,
+otherwise the container-side TCP port from ``network`` (never the host mapping).
+"""
+
+from __future__ import annotations
+
+import httpx
+import pytest
+
+from hle_client.discovery.homeassistant import (
+    CORE_ADDRESS,
+    CORE_PORT,
+    HomeAssistantProvider,
+)
+
+SELF_SLUG = "local_hle"
+
+JELLYFIN = {
+    "slug": "a0d7b954_jellyfin",
+    "name": "Jellyfin",
+    "version": "10.9.11",
+    "installed": True,
+    "state": "started",
+}
+JELLYFIN_INFO = {
+    "slug": "a0d7b954_jellyfin",
+    "name": "Jellyfin",
+    "version": "10.9.11",
+    "hostname": "a0d7b954-jellyfin",
+    "ingress": True,
+    "ingress_port": 8099,
+    "webui": "http://a0d7b954-jellyfin:8096",
+    "network": {"8096/tcp": 8096},
+}
+
+MOSQUITTO = {
+    "slug": "core_mosquitto",
+    "name": "Mosquitto broker",
+    "version": "6.4.1",
+    "installed": True,
+    "state": "started",
+}
+MOSQUITTO_INFO = {
+    "slug": "core_mosquitto",
+    "name": "Mosquitto broker",
+    "version": "6.4.1",
+    "hostname": "core-mosquitto",
+    "network": {"1883/tcp": 1883, "9001/tcp": 9001},
+}
+
+NODE_RED = {
+    "slug": "local_node_red",
+    "name": "Node-RED",
+    "version": "19.0.2",
+    "installed": True,
+    "state": "started",
+}
+NODE_RED_INFO = {
+    "slug": "local_node_red",
+    "name": "Node-RED",
+    "version": "19.0.2",
+    "network": {"1880/tcp": 1880},
+}
+
+
+class Supervisor:
+    """A minimal stand-in for the Supervisor API."""
+
+    def __init__(self, addons=(), infos=None, self_slug=SELF_SLUG, status=200) -> None:
+        self.addons = list(addons)
+        self.infos = infos or {}
+        self.self_slug = self_slug
+        self.status = status
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if self.status != 200:
+            return httpx.Response(self.status, json={})
+
+        path = request.url.path
+        if path == "/addons":
+            return httpx.Response(200, json={"addons": self.addons})
+        if path == "/addons/self/info":
+            return httpx.Response(200, json={"data": {"slug": self.self_slug}})
+
+        slug = path.removeprefix("/addons/").removesuffix("/info")
+        if slug in self.infos:
+            return httpx.Response(200, json={"data": self.infos[slug]})
+        return httpx.Response(404, json={})
+
+
+@pytest.fixture
+def token(monkeypatch):
+    monkeypatch.setenv("SUPERVISOR_TOKEN", "test-token")
+    return "test-token"
+
+
+def provider(supervisor: Supervisor) -> HomeAssistantProvider:
+    return HomeAssistantProvider(httpx.MockTransport(supervisor))
+
+
+async def scan(supervisor: Supervisor):
+    return await provider(supervisor).scan()
+
+
+def test_unavailable_without_supervisor_token(monkeypatch):
+    monkeypatch.delenv("SUPERVISOR_TOKEN", raising=False)
+    assert HomeAssistantProvider().available() is False
+
+
+def test_available_with_supervisor_token(token):
+    assert HomeAssistantProvider().available() is True
+
+
+async def test_core_entry_is_always_present(token):
+    supervisor = Supervisor()
+    services = await scan(supervisor)
+
+    assert [s.id for s in services] == ["core"]
+    core = services[0]
+    assert core.provider == "ha"
+    assert core.name == "Home Assistant"
+    assert core.address == CORE_ADDRESS
+    assert core.ports == [CORE_PORT]
+
+
+async def test_scan_sends_the_supervisor_token(token):
+    supervisor = Supervisor()
+    await scan(supervisor)
+
+    assert all(r.headers["Authorization"] == f"Bearer {token}" for r in supervisor.requests)
+
+
+async def test_started_addon_with_ingress_uses_ingress_port(token):
+    supervisor = Supervisor(addons=[JELLYFIN], infos={JELLYFIN["slug"]: JELLYFIN_INFO})
+    services = await scan(supervisor)
+
+    assert [s.id for s in services] == ["core", JELLYFIN["slug"]]
+    addon = services[1]
+    # ingress_port, not the network's 8096.
+    assert addon.address == "http://a0d7b954-jellyfin:8099"
+    assert addon.ports == [8099]
+    assert addon.name == "Jellyfin"
+    assert addon.namespace == "addons"
+    assert addon.labels == {"slug": JELLYFIN["slug"], "version": "10.9.11"}
+
+
+async def test_started_addon_with_only_a_network_port_uses_container_port(token):
+    supervisor = Supervisor(addons=[MOSQUITTO], infos={MOSQUITTO["slug"]: MOSQUITTO_INFO})
+    services = await scan(supervisor)
+
+    addon = services[1]
+    # First TCP key on the container side; the host mapping is not used.
+    assert addon.address == "http://core-mosquitto:1883"
+    assert addon.ports == [1883]
+
+
+async def test_missing_hostname_falls_back_to_the_slug(token):
+    supervisor = Supervisor(addons=[NODE_RED], infos={NODE_RED["slug"]: NODE_RED_INFO})
+    services = await scan(supervisor)
+
+    assert services[1].address == "http://local-node-red:1880"
+
+
+async def test_stopped_addon_is_skipped(token):
+    stopped = {**JELLYFIN, "state": "stopped"}
+    supervisor = Supervisor(addons=[stopped], infos={JELLYFIN["slug"]: JELLYFIN_INFO})
+    services = await scan(supervisor)
+
+    assert [s.id for s in services] == ["core"]
+    assert not any(r.url.path == f"/addons/{JELLYFIN['slug']}/info" for r in supervisor.requests)
+
+
+async def test_self_is_skipped(token):
+    addon = {**JELLYFIN, "slug": SELF_SLUG}
+    supervisor = Supervisor(
+        addons=[addon],
+        infos={SELF_SLUG: {**JELLYFIN_INFO, "slug": SELF_SLUG}},
+        self_slug=SELF_SLUG,
+    )
+    services = await scan(supervisor)
+
+    assert [s.id for s in services] == ["core"]
+
+
+async def test_addon_without_tcp_port_is_skipped(token):
+    addon = {**MOSQUITTO, "slug": "core_udp_only"}
+    info = {**MOSQUITTO_INFO, "slug": "core_udp_only", "network": {"9000/udp": 9000}}
+    supervisor = Supervisor(addons=[addon], infos={"core_udp_only": info})
+    services = await scan(supervisor)
+
+    assert [s.id for s in services] == ["core"]
+
+
+async def test_forbidden_returns_empty_without_raising(token):
+    supervisor = Supervisor(status=403)
+
+    assert await scan(supervisor) == []

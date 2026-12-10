@@ -66,6 +66,12 @@ def default_providers() -> list[DiscoveryProvider]:
         providers.append(DockerProvider())
     except Exception as exc:  # noqa: BLE001
         logger.debug("Docker provider unavailable: %s", exc)
+    try:
+        from hle_client.discovery.homeassistant import HomeAssistantProvider
+
+        providers.append(HomeAssistantProvider())
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Home Assistant provider unavailable: %s", exc)
     return providers
 
 
