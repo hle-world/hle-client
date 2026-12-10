@@ -2,10 +2,6 @@
 
 ## v2612.4 — 2026-12-10
 
-<!-- TODO: Fill in release notes before merging -->
-
-## Unreleased
-
 ### Fixed
 
 - Home Assistant add-on discovery found nothing on real installs: it listed
