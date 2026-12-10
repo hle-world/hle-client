@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v2612.4 — 2026-12-10
 
 ### Fixed
 
