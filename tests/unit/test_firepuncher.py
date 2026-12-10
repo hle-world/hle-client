@@ -834,6 +834,41 @@ class TestLocalClient:
             await client.close_all()
 
 
+class TestServerFirstBytes:
+    """A service that greets on accept (SSH, SMTP, MySQL) must not lose it.
+
+    The agent sends FP_READY and then the service's first bytes back to back, so
+    the receive loop can process the DATA before ``_on_client`` resumes from
+    ``ready.wait()``. The greeting used to be dropped as an unknown stream, and
+    SSH then failed with ``kex_exchange_identification`` / "banner exchange".
+    """
+
+    async def test_ready_then_data_back_to_back_reaches_the_local_writer(self):
+        out = Collector()
+        client = FpLocalClient(send=out, target_host="localhost", target_port=22, connected=True)
+        server = await client.serve("127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+
+        async with server:
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                await asyncio.sleep(0.05)
+                sid = out.first(FpMsgType.OPEN)["stream_id"]
+
+                # Back to back with no event-loop turn in between: exactly the
+                # ordering the agent produces when the service speaks first.
+                await client.handle({"type": FpMsgType.READY, "stream_id": sid})
+                await client.handle(FpData.of(sid, b"SSH-2.0-greeting").model_dump())
+
+                got = await asyncio.wait_for(reader.read(len(b"SSH-2.0-greeting")), timeout=2)
+                assert got == b"SSH-2.0-greeting"
+            finally:
+                # Close both ends even on failure, or the server's shutdown
+                # waits forever for this connection's handler.
+                writer.close()
+                await client.close_all()
+
+
 class _FakeWriter:
     def write(self, _data: bytes) -> None:
         pass
