@@ -292,6 +292,12 @@ hle daemon refresh --all            # Rebuild service files after an upgrade
 hle daemon delete tv                # Stop, disable, remove
 ```
 
+Re-running an install with the same arguments changes nothing: on macOS the
+launchd job is left exactly as it is, so macOS does not show its "can run in the
+background" notice again. Change an argument (a different `--port`, say) and the
+job is rewritten and reloaded. Pass `--restart` to restart a job whose file is
+unchanged.
+
 ### `hle update`
 
 Update the client to the latest version, regardless of how it was installed

@@ -4,6 +4,10 @@
 
 ### Fixed
 
+- macOS: re-running the same `hle daemon install` no longer rewrites or reloads
+  an unchanged launchd agent, so macOS stops showing the "hle can run in the
+  background" notice on every re-run. A changed argument still reloads the job;
+  pass `--restart` to force a restart when the file is unchanged.
 - macOS: a system service that runs as a normal user (`sudo hle daemon install`,
   or `--run-as`) now starts. Its log files in `/var/log` are created for that
   user; before, launchd could not open them and the job exited with code 78.

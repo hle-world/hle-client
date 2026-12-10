@@ -1218,8 +1218,34 @@ def render_launchd_plist(
     return "\n".join(lines)
 
 
-def _launchctl(*args: str) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(["launchctl", *args], check=False)  # noqa: S603 — argv built internally
+def _launchctl(*args: str, capture: bool = False) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(  # noqa: S603 — argv built internally
+        ["launchctl", *args], check=False, capture_output=capture
+    )
+
+
+def _launchd_domain(user_mode: bool) -> str:
+    """The launchd domain a job is loaded in: ``gui/<uid>`` or ``system``."""
+    return f"gui/{os.getuid()}" if user_mode else "system"
+
+
+def _launchd_is_loaded(plabel: str, user_mode: bool) -> bool:
+    """Whether launchd already knows this job, without printing its innards."""
+    target = f"{_launchd_domain(user_mode)}/{plabel}"
+    return _launchctl("print", target, capture=True).returncode == 0
+
+
+def _file_matches(path: Path, text: str) -> bool:
+    """Whether ``path`` already contains exactly ``text``.
+
+    Install is made idempotent by comparing rendered text before writing:
+    re-writing an identical plist makes macOS treat it as a new item and show
+    the "can run in the background" notice again.
+    """
+    try:
+        return path.is_file() and path.read_text() == text
+    except (OSError, UnicodeDecodeError):
+        return False
 
 
 def _launchd_dir(user_mode: bool) -> Path:
@@ -1286,6 +1312,7 @@ def _launchd_install(
     user_mode: bool,
     run_as: str | None,
     start: bool,
+    force_restart: bool = False,
     agent_config: str | None = None,
     spec: dict[str, Any] | None = None,
     env: dict[str, str] | None = None,
@@ -1311,48 +1338,73 @@ def _launchd_install(
         env_file=str(env_path),
         spec=spec,
     )
+    env_text = _launchd_env_file_text(env) if env else None
     path = _launchd_dir(user_mode) / f"{plabel}.plist"
-    if run_as_user:
-        _prepare_launchd_logs(log_dir, label, run_as_user)
-    try:
-        if env:
-            # Before the plist, so launchd never loads a job whose file is missing.
-            _write_env_file(env_path, _launchd_env_file_text(env))
-            if run_as_user:
-                # launchd runs the wrapper *as the service user*, so that user —
-                # not root, who wrote the file — has to be able to read it.
-                # systemd instead reads its EnvironmentFile as root, before it
-                # drops privileges, so its file stays root-owned.
-                try:
-                    shutil.chown(env_path, user=run_as_user)
-                except (LookupError, OSError) as exc:
-                    raise HleError(
-                        f"Could not give {run_as_user} read access to {env_path}: {exc}",
-                        hint="Pass --run-as with an existing local user.",
-                    ) from None
-        _write_service_file(path, plist, private=bool(env))
-    except PermissionError:
-        raise HleError(
-            f"Permission denied writing {path}.",
-            hint="Re-run with sudo, or use --user for a per-user agent.",
-        ) from None
 
-    console.print(f"[green]Wrote[/green] {path}")
-    if start:
+    # Rendering is a pure function, so the bytes about to be written can be
+    # compared first. Rewriting or reloading an unchanged agent makes macOS
+    # treat it as a new item and show "can run in the background" again, so a
+    # repeated install (a script, an agent, `hle update`) must leave it alone.
+    same_plist = _file_matches(path, plist)
+    same_env = env_text is None or _file_matches(env_path, env_text)
+    changed = not (same_plist and same_env)
+
+    if not changed and _launchd_is_loaded(plabel, user_mode):
+        if force_restart and start:
+            # An explicit restart of an unchanged, loaded job: kickstart it
+            # without rewriting the plist that would re-trigger the notice.
+            _launchctl("kickstart", "-k", f"{_launchd_domain(user_mode)}/{plabel}")
+            console.print(f"[green]Restarted[/green] {plabel}")
+        else:
+            console.print(f"Unchanged: {path} (already loaded)")
+        return
+
+    if changed:
+        if run_as_user:
+            _prepare_launchd_logs(log_dir, label, run_as_user)
+        try:
+            if env and not same_env:
+                # Before the plist, so launchd never loads a job whose file is missing.
+                _write_env_file(env_path, env_text or "")
+                if run_as_user:
+                    # launchd runs the wrapper *as the service user*, so that user —
+                    # not root, who wrote the file — has to be able to read it.
+                    # systemd instead reads its EnvironmentFile as root, before it
+                    # drops privileges, so its file stays root-owned.
+                    try:
+                        shutil.chown(env_path, user=run_as_user)
+                    except (LookupError, OSError) as exc:
+                        raise HleError(
+                            f"Could not give {run_as_user} read access to {env_path}: {exc}",
+                            hint="Pass --run-as with an existing local user.",
+                        ) from None
+            if not same_plist:
+                _write_service_file(path, plist, private=bool(env))
+        except PermissionError:
+            raise HleError(
+                f"Permission denied writing {path}.",
+                hint="Re-run with sudo, or use --user for a per-user agent.",
+            ) from None
+
+        console.print(f"[green]Wrote[/green] {path}")
+
+    if not start:
+        console.print(f"Run: launchctl load -w {path}")
+        return
+
+    if changed:
         # Reload cleanly: unload first (ignore errors) so re-install re-reads.
         _launchctl("unload", str(path))
-        result = _launchctl("load", "-w", str(path))
-        if result.returncode == 0:
+    result = _launchctl("load", "-w", str(path))
+    if result.returncode == 0:
+        if changed or force_restart:
             # `load` on an already-loaded job is a no-op, so a refresh could
             # leave the old process (and its old code) running. `kickstart -k`
             # restarts it, so the newly written plist is what actually runs.
-            domain = f"gui/{os.getuid()}" if user_mode else "system"
-            _launchctl("kickstart", "-k", f"{domain}/{plabel}")
-            console.print(f"[green]Loaded[/green] {plabel}")
-        else:
-            console.print(f"[yellow]Wrote plist but failed to load {plabel}.[/yellow]")
+            _launchctl("kickstart", "-k", f"{_launchd_domain(user_mode)}/{plabel}")
+        console.print(f"[green]Loaded[/green] {plabel}")
     else:
-        console.print(f"Run: launchctl load -w {path}")
+        console.print(f"[yellow]Wrote plist but failed to load {plabel}.[/yellow]")
 
 
 def _launchd_uninstall(*, label: str, name: str | None, user_mode: bool) -> None:
@@ -2201,7 +2253,12 @@ def restart_service(name: str, user_mode: bool | None = None) -> bool:
 
 
 def _install_from_spec(
-    spec: dict[str, Any], *, plat: str, start: bool, harden: bool = False
+    spec: dict[str, Any],
+    *,
+    plat: str,
+    start: bool,
+    harden: bool = False,
+    force_restart: bool = False,
 ) -> None:
     """Write and start one service from its spec, on whichever manager runs here.
 
@@ -2284,6 +2341,7 @@ def _install_from_spec(
             user_mode=user_mode,
             run_as=spec.get("run_as"),
             start=start,
+            force_restart=force_restart,
             agent_config=spec.get("agent_config"),
             spec=stamped,
             env=env,
@@ -2384,7 +2442,9 @@ def refresh_service(name: str, user_mode: bool) -> str:
     if spec is None:
         return "restarted" if restart_service(name, user_mode) else "failed"
     try:
-        _install_from_spec(spec, plat=current_platform(), start=True)
+        # An explicit restart: a refresh exists to move a running service onto
+        # the installed client, so an unchanged plist must still kick it.
+        _install_from_spec(spec, plat=current_platform(), start=True, force_restart=True)
     except HleError:
         # The backend says why on its way out; here it is one of N services
         # being refreshed, and the caller reports per service.
@@ -2526,6 +2586,13 @@ def install_group() -> None:
     "--system", "system_mode", is_flag=True, default=False, help="Install a system-wide service"
 )
 @click.option("--run-as", "run_as", default=None, help="System service user (default: current)")
+@click.option(
+    "--restart",
+    "force_restart",
+    is_flag=True,
+    default=False,
+    help="Restart even if nothing changed (macOS launchd)",
+)
 @click.option("--start/--no-start", default=True, help="Enable + start the service now")
 def install(
     agent_mode: bool,
@@ -2544,6 +2611,7 @@ def install(
     system_mode: bool,
     run_as: str | None,
     start: bool,
+    force_restart: bool,
     **tunnel_params: Any,
 ) -> None:
     """Install (and start) a background service — the flag form.
@@ -2672,7 +2740,7 @@ def install(
         # client older than TunnelSpec can still replay this stamp.
         spec["tunnel"] = tunnel.model_dump()
         spec["allow"] = list(allow)
-    _install_from_spec(spec, plat=plat, start=start, harden=True)
+    _install_from_spec(spec, plat=plat, start=start, harden=True, force_restart=force_restart)
 
     if agent_mode:
         console.print(
@@ -2697,7 +2765,14 @@ def _scope_options(f: F) -> F:
         "--system", "system_mode", is_flag=True, default=False, help="Install a system-wide service"
     )(f)
     f = click.option("--run-as", "run_as", default=None, help="System service user")(f)
-    return click.option("--start/--no-start", default=True, help="Enable + start it now")(f)
+    f = click.option("--start/--no-start", default=True, help="Enable + start it now")(f)
+    return click.option(
+        "--restart",
+        "force_restart",
+        is_flag=True,
+        default=False,
+        help="Restart even if nothing changed (macOS launchd)",
+    )(f)
 
 
 @install_group.command("tunnel")

@@ -1007,6 +1007,99 @@ class TestLaunchdInstallRestartsARunningService:
         assert calls[-1] == ("kickstart", "-k", "system/world.hle.agent")
 
 
+class TestLaunchdInstallIsIdempotent:
+    """Re-running an unchanged install must not touch launchd again.
+
+    Every rewrite or reload of a launchd agent makes macOS treat it as a new
+    item and show "hle can run in the background" once more, so a script that
+    re-runs the same install (or `hle update` on an already-current client)
+    spams the user although nothing changed.
+    """
+
+    def _setup(self, tmp_path, monkeypatch, *, loaded: bool) -> list[tuple[str, ...]]:
+        calls: list[tuple[str, ...]] = []
+
+        def fake(*args, **kwargs):
+            calls.append(args)
+            if args[:1] == ("print",):
+                return SimpleNamespace(returncode=0 if loaded else 1)
+            return SimpleNamespace(returncode=0)
+
+        monkeypatch.setattr(service_cmd, "_launchd_dir", lambda user_mode: tmp_path)
+        monkeypatch.setattr(service_cmd, "_launchd_log_dir", lambda user_mode: str(tmp_path))
+        monkeypatch.setattr(service_cmd, "find_hle_path", lambda: "/usr/bin/hle")
+        monkeypatch.setattr(service_cmd, "_launchctl", fake)
+        monkeypatch.setattr(service_cmd, "_prepare_launchd_logs", lambda *a: None)
+        monkeypatch.setattr(service_cmd.getpass, "getuser", lambda: "u")
+        return calls
+
+    def _install(self, run_args=None, *, force_restart: bool = False) -> None:
+        service_cmd._launchd_install(
+            label="agent",
+            run_args=run_args or ["agent", "run"],
+            name=None,
+            user_mode=True,
+            run_as=None,
+            start=True,
+            force_restart=force_restart,
+        )
+
+    def test_a_second_identical_install_writes_nothing_and_reloads_nothing(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        calls = self._setup(tmp_path, monkeypatch, loaded=True)
+        self._install()  # first run: writes and loads
+        calls.clear()
+        self._install()  # second run: identical arguments
+        assert calls == [("print", f"gui/{os.getuid()}/world.hle.agent")]
+        out = _ANSI.sub("", capsys.readouterr().out)
+        assert "Unchanged:" in out
+        assert "already loaded" in out
+
+    def test_identical_but_not_loaded_is_loaded(self, tmp_path, monkeypatch):
+        calls = self._setup(tmp_path, monkeypatch, loaded=False)
+        self._install()
+        calls.clear()
+        self._install()
+        kinds = [c[0] for c in calls]
+        assert kinds == ["print", "load"]
+        assert calls[1][:2] == ("load", "-w")
+
+    def test_a_changed_argument_rewrites_and_reloads(self, tmp_path, monkeypatch):
+        calls = self._setup(tmp_path, monkeypatch, loaded=True)
+        self._install(["agent", "run", "--port", "1234"])
+        calls.clear()
+        self._install(["agent", "run", "--port", "5678"])
+        kinds = [c[0] for c in calls]
+        assert kinds == ["unload", "load", "kickstart"]
+        assert "5678" in (tmp_path / "world.hle.agent.plist").read_text()
+
+    def test_restart_forces_a_kickstart_of_an_unchanged_job(self, tmp_path, monkeypatch):
+        calls = self._setup(tmp_path, monkeypatch, loaded=True)
+        self._install()
+        calls.clear()
+        self._install(force_restart=True)
+        assert calls == [
+            ("print", f"gui/{os.getuid()}/world.hle.agent"),
+            ("kickstart", "-k", f"gui/{os.getuid()}/world.hle.agent"),
+        ]
+
+    def test_the_restart_flag_reaches_launchd_through_the_cli(self, tmp_path, monkeypatch):
+        calls = self._setup(tmp_path, monkeypatch, loaded=True)
+        argv = ["daemon", "install", "tunnel", "ha", "http://localhost:8123", "--user"]
+        with (
+            patch("hle_client.service_cmd._require_supported", return_value="darwin"),
+            patch("hle_client.service_cmd.resolve_user_mode", return_value=True),
+        ):
+            first = CliRunner().invoke(main, argv)
+            calls.clear()
+            second = CliRunner().invoke(main, [*argv, "--restart"])
+        assert first.exit_code == 0, first.output
+        assert second.exit_code == 0, second.output
+        target = f"gui/{os.getuid()}/world.hle.tunnel.ha"
+        assert calls == [("print", target), ("kickstart", "-k", target)]
+
+
 @pytest.mark.skipif(os.name != "posix", reason="launchd logs need POSIX ownership")
 class TestLaunchdLogsBelongToTheServiceUser:
     """launchd opens the log files as UserName, who cannot create them in /var/log.
