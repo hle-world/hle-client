@@ -1,5 +1,9 @@
 # Changelog
 
+## v2612.3 — 2026-12-10
+
+<!-- TODO: Fill in release notes before merging -->
+
 ## v2612.2 — 2026-12-10
 
 ### Fixed
