@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 from typing import Any
 
 import httpx
@@ -100,8 +101,9 @@ class HomeAssistantProvider:
         addons_resp.raise_for_status()
         self_resp.raise_for_status()
 
-        addons = addons_resp.json().get("addons") or []
-        self_slug = _slug((self_resp.json().get("data") or {}))
+        # Every Supervisor reply is wrapped: {"result": "ok", "data": {...}}.
+        addons = (addons_resp.json().get("data") or {}).get("addons") or []
+        self_slug = _slug(self_resp.json().get("data") or {})
 
         candidates = [
             addon
@@ -111,17 +113,18 @@ class HomeAssistantProvider:
             and _slug(addon)
             and _slug(addon) != self_slug
         ]
-        if candidates:
-            infos = await asyncio.gather(
-                *(client.get(self._url(f"/addons/{_slug(addon)}/info")) for addon in candidates)
-            )
-            for resp in infos:
-                resp.raise_for_status()
-        else:
-            infos = []
+        # One add-on whose info fails (removed mid-scan, a Supervisor hiccup) is
+        # skipped on its own; it must not hide every other add-on.
+        infos = await asyncio.gather(
+            *(client.get(self._url(f"/addons/{_slug(addon)}/info")) for addon in candidates),
+            return_exceptions=True,
+        )
 
         services = [_core_service()]
         for addon, resp in zip(candidates, infos, strict=True):
+            if isinstance(resp, BaseException) or resp.status_code != 200:
+                logger.debug("Discovery: skipping add-on %s: info unavailable", _slug(addon))
+                continue
             info = resp.json().get("data") or {}
             service = _addon_service(addon, info)
             if service is not None:
@@ -166,19 +169,35 @@ def _addon_service(addon: dict[str, Any], info: dict[str, Any]) -> DiscoveredSer
     )
 
 
-def _web_port(info: dict[str, Any]) -> int | None:
-    """The add-on's web port: ingress first, else its first TCP network port.
+_WEBUI_PORT_RE = re.compile(r"\[PORT:(\d+)\]")
+_WEBUI_LITERAL_PORT_RE = re.compile(r"^[a-z]+://[^/:]+:(\d+)", re.IGNORECASE)
 
-    ``ingress_port`` is how Supervisor maps the add-on's UI, so it is the right
-    port whenever the add-on advertises a web interface. Otherwise the
-    ``network`` mapping says which container-side ports exist; its keys are
-    ``"8096/tcp"`` and its values are host-side mappings we must not use.
+
+def _web_port(info: dict[str, Any]) -> int | None:
+    """The container-side port the add-on serves its web UI on.
+
+    Preference order:
+    1. ``webui``: the add-on's own declaration of its UI, as a template such as
+       ``http://[HOST]:[PORT:8096]/``. ``[PORT:8096]`` names the container-side
+       port, which is what the agent dials on the add-on network.
+    2. The first TCP key of ``network`` (``"8096/tcp"``); its values are
+       host-side mappings and are not used.
+    3. ``ingress_port``, last: many add-ons accept that port only from the
+       Supervisor's ingress proxy and answer anything else with 401/403.
     """
-    if info.get("webui") or info.get("ingress"):
+    webui = info.get("webui")
+    if isinstance(webui, str) and webui:
+        match = _WEBUI_PORT_RE.search(webui) or _WEBUI_LITERAL_PORT_RE.match(webui)
+        if match:
+            return int(match.group(1))
+    port = _first_tcp_port(info.get("network"))
+    if port is not None:
+        return port
+    if info.get("ingress"):
         ingress_port = info.get("ingress_port")
         if isinstance(ingress_port, int) and not isinstance(ingress_port, bool):
             return ingress_port
-    return _first_tcp_port(info.get("network"))
+    return None
 
 
 def _first_tcp_port(network: object) -> int | None:

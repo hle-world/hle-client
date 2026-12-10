@@ -33,8 +33,26 @@ JELLYFIN_INFO = {
     "hostname": "a0d7b954-jellyfin",
     "ingress": True,
     "ingress_port": 8099,
-    "webui": "http://a0d7b954-jellyfin:8096",
+    "webui": "http://[HOST]:[PORT:8096]/",
     "network": {"8096/tcp": 8096},
+}
+
+# An add-on whose only web surface is the Supervisor's ingress panel.
+INGRESS_ONLY = {
+    "slug": "core_ingress_only",
+    "name": "Ingress Only",
+    "version": "1.0.0",
+    "installed": True,
+    "state": "started",
+}
+INGRESS_ONLY_INFO = {
+    "slug": "core_ingress_only",
+    "name": "Ingress Only",
+    "version": "1.0.0",
+    "hostname": "core-ingress-only",
+    "ingress": True,
+    "ingress_port": 8099,
+    "network": {},
 }
 
 MOSQUITTO = {
@@ -84,7 +102,8 @@ class Supervisor:
 
         path = request.url.path
         if path == "/addons":
-            return httpx.Response(200, json={"addons": self.addons})
+            # The real Supervisor wraps every reply: {"result": "ok", "data": {...}}.
+            return httpx.Response(200, json={"result": "ok", "data": {"addons": self.addons}})
         if path == "/addons/self/info":
             return httpx.Response(200, json={"data": {"slug": self.self_slug}})
 
@@ -136,15 +155,16 @@ async def test_scan_sends_the_supervisor_token(token):
     assert all(r.headers["Authorization"] == f"Bearer {token}" for r in supervisor.requests)
 
 
-async def test_started_addon_with_ingress_uses_ingress_port(token):
+async def test_webui_template_port_wins_over_ingress(token):
     supervisor = Supervisor(addons=[JELLYFIN], infos={JELLYFIN["slug"]: JELLYFIN_INFO})
     services = await scan(supervisor)
 
     assert [s.id for s in services] == ["core", JELLYFIN["slug"]]
     addon = services[1]
-    # ingress_port, not the network's 8096.
-    assert addon.address == "http://a0d7b954-jellyfin:8099"
-    assert addon.ports == [8099]
+    # The webui's [PORT:8096], not ingress_port: an ingress port often accepts
+    # only the Supervisor's ingress proxy.
+    assert addon.address == "http://a0d7b954-jellyfin:8096"
+    assert addon.ports == [8096]
     assert addon.name == "Jellyfin"
     assert addon.namespace == "addons"
     assert addon.labels == {"slug": JELLYFIN["slug"], "version": "10.9.11"}
@@ -195,6 +215,21 @@ async def test_addon_without_tcp_port_is_skipped(token):
     services = await scan(supervisor)
 
     assert [s.id for s in services] == ["core"]
+
+
+async def test_ingress_only_addon_falls_back_to_ingress_port(token):
+    supervisor = Supervisor(addons=[INGRESS_ONLY], infos={INGRESS_ONLY["slug"]: INGRESS_ONLY_INFO})
+    services = await scan(supervisor)
+
+    assert services[1].address == "http://core-ingress-only:8099"
+
+
+async def test_one_failing_addon_info_does_not_hide_the_others(token):
+    # NODE_RED has no info entry, so its lookup returns 404.
+    supervisor = Supervisor(addons=[NODE_RED, MOSQUITTO], infos={MOSQUITTO["slug"]: MOSQUITTO_INFO})
+    services = await scan(supervisor)
+
+    assert [s.id for s in services] == ["core", MOSQUITTO["slug"]]
 
 
 async def test_forbidden_returns_empty_without_raising(token):
