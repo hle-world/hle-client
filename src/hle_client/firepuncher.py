@@ -393,6 +393,14 @@ class FpLocalClient:
             return
 
         stream_id = uuid.uuid4().hex
+        # Register the stream before the open goes out. The agent sends FP_READY
+        # and then the service's first bytes back to back — a server-first
+        # protocol like SSH greets on accept — so the read loop can hand us that
+        # DATA before this task resumes from ``ready.wait()``. With the stream
+        # already in place those early bytes reach the local socket instead of
+        # being dropped, which is what made SSH fail its banner exchange ~20% of
+        # the time. Reading from the local socket still starts only after READY.
+        self._streams[stream_id] = _Stream(reader=reader, writer=writer)
         ready = asyncio.Event()
         self._ready[stream_id] = ready
         await self.send(
@@ -406,20 +414,15 @@ class FpLocalClient:
         try:
             await asyncio.wait_for(ready.wait(), timeout=self.ready_timeout)
         except TimeoutError:
-            writer.close()
-            self._ready.pop(stream_id, None)
+            await self._drop(stream_id)
             return
 
         # An error arrived instead of a ready — the agent refused or couldn't dial.
         if stream_id in self._errors:
             self._errors.pop(stream_id, None)
-            self._ready.pop(stream_id, None)
-            with contextlib.suppress(Exception):
-                writer.close()
-                await writer.wait_closed()
+            await self._drop(stream_id)
             return
 
-        self._streams[stream_id] = _Stream(reader=reader, writer=writer)
         try:
             while True:
                 chunk = await reader.read(FP_MAX_CHUNK)

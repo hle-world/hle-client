@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Fix SSH and other server-speaks-first connections through `hle fp`
+  intermittently failing with a banner exchange error (#306).
 - macOS: a system service that runs as a normal user (`sudo hle daemon install`,
   or `--run-as`) now starts. Its log files in `/var/log` are created for that
   user; before, launchd could not open them and the job exited with code 78.
