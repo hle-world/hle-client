@@ -1096,7 +1096,7 @@ class TestLaunchdInstallIsIdempotent:
             second = CliRunner().invoke(main, [*argv, "--restart"])
         assert first.exit_code == 0, first.output
         assert second.exit_code == 0, second.output
-        target = f"gui/{os.getuid()}/world.hle.tunnel.ha"
+        target = f"gui/{os.getuid()}/{service_cmd.launchd_label('ha')}"
         assert calls == [("print", target), ("kickstart", "-k", target)]
 
 
