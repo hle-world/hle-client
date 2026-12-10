@@ -88,11 +88,13 @@ hle daemon install _flags  [command]  hidden=True  help='Install (and start) a b
     option   --user                       name=user_mode type=boolean required=False multiple=False nargs=1 flag=True envvar=None default_set=True hidden=False
     option   --system                     name=system_mode type=boolean required=False multiple=False nargs=1 flag=True envvar=None default_set=True hidden=False
     option   --run-as                     name=run_as type=text required=False multiple=False nargs=1 flag=False envvar=None default_set=False hidden=False
+    option   --restart                    name=force_restart type=boolean required=False multiple=False nargs=1 flag=True envvar=None default_set=True hidden=False
     option   --start                      name=start type=boolean required=False multiple=False nargs=1 flag=True envvar=None default_set=True hidden=False
     option   --help                       name=help type=boolean required=False multiple=False nargs=1 flag=True envvar=None default_set=True hidden=False
 hle daemon install agent  [command]  hidden=False  help='Install the dashboard-driven agent.'
     option   --relay-host                 name=relay_host type=text required=False multiple=False nargs=1 flag=False envvar=None default_set=False hidden=False
     option   --relay-port                 name=relay_port type=integer required=False multiple=False nargs=1 flag=False envvar=None default_set=False hidden=False
+    option   --restart                    name=force_restart type=boolean required=False multiple=False nargs=1 flag=True envvar=None default_set=True hidden=False
     option   --start                      name=start type=boolean required=False multiple=False nargs=1 flag=True envvar=None default_set=True hidden=False
     option   --run-as                     name=run_as type=text required=False multiple=False nargs=1 flag=False envvar=None default_set=False hidden=False
     option   --system                     name=system_mode type=boolean required=False multiple=False nargs=1 flag=True envvar=None default_set=True hidden=False
@@ -106,6 +108,7 @@ hle daemon install firepuncher  [command]  hidden=False  help='Install a permane
     option   --bind                       name=fp_bind type=text required=False multiple=False nargs=1 flag=False envvar=None default_set=False hidden=False
     option   --relay-host                 name=relay_host type=text required=False multiple=False nargs=1 flag=False envvar=None default_set=False hidden=False
     option   --relay-port                 name=relay_port type=integer required=False multiple=False nargs=1 flag=False envvar=None default_set=False hidden=False
+    option   --restart                    name=force_restart type=boolean required=False multiple=False nargs=1 flag=True envvar=None default_set=True hidden=False
     option   --start                      name=start type=boolean required=False multiple=False nargs=1 flag=True envvar=None default_set=True hidden=False
     option   --run-as                     name=run_as type=text required=False multiple=False nargs=1 flag=False envvar=None default_set=False hidden=False
     option   --system                     name=system_mode type=boolean required=False multiple=False nargs=1 flag=True envvar=None default_set=True hidden=False
@@ -125,6 +128,7 @@ hle daemon install tunnel  [command]  hidden=False  help='Install one always-on 
     option   --option                     name=options type=text required=False multiple=True nargs=1 flag=False envvar=None default_set=True hidden=False
     option   --response-timeout           name=response_timeout type=integer range required=False multiple=False nargs=1 flag=False envvar=None default_set=False hidden=False
     option   --allow                      name=allow type=text required=False multiple=True nargs=1 flag=False envvar=None default_set=True hidden=False
+    option   --restart                    name=force_restart type=boolean required=False multiple=False nargs=1 flag=True envvar=None default_set=True hidden=False
     option   --start                      name=start type=boolean required=False multiple=False nargs=1 flag=True envvar=None default_set=True hidden=False
     option   --run-as                     name=run_as type=text required=False multiple=False nargs=1 flag=False envvar=None default_set=False hidden=False
     option   --system                     name=system_mode type=boolean required=False multiple=False nargs=1 flag=True envvar=None default_set=True hidden=False
