@@ -851,19 +851,22 @@ class TestServerFirstBytes:
 
         async with server:
             reader, writer = await asyncio.open_connection("127.0.0.1", port)
-            await asyncio.sleep(0.05)
-            sid = out.first(FpMsgType.OPEN)["stream_id"]
+            try:
+                await asyncio.sleep(0.05)
+                sid = out.first(FpMsgType.OPEN)["stream_id"]
 
-            # Back to back with no event-loop turn in between: exactly the
-            # ordering the agent produces when the service speaks first.
-            await client.handle({"type": FpMsgType.READY, "stream_id": sid})
-            await client.handle(FpData.of(sid, b"SSH-2.0-greeting").model_dump())
+                # Back to back with no event-loop turn in between: exactly the
+                # ordering the agent produces when the service speaks first.
+                await client.handle({"type": FpMsgType.READY, "stream_id": sid})
+                await client.handle(FpData.of(sid, b"SSH-2.0-greeting").model_dump())
 
-            got = await asyncio.wait_for(reader.read(len(b"SSH-2.0-greeting")), timeout=2)
-            assert got == b"SSH-2.0-greeting"
-
-            writer.close()
-            await client.close_all()
+                got = await asyncio.wait_for(reader.read(len(b"SSH-2.0-greeting")), timeout=2)
+                assert got == b"SSH-2.0-greeting"
+            finally:
+                # Close both ends even on failure, or the server's shutdown
+                # waits forever for this connection's handler.
+                writer.close()
+                await client.close_all()
 
 
 class _FakeWriter:
