@@ -42,6 +42,21 @@ console = Console()
 
 WS_MAX_MESSAGE_SIZE = 4 * 1024 * 1024
 
+# Relaxed keepalive for the relay socket. A VNC or other bulk forward pushes
+# data continuously, and on a busy or slow link the pong can wait behind queued
+# data for longer than the library's default ping timeout (20s), which drops a
+# healthy connection. The tunnel's control connection uses the same settings for
+# the same reason (see tunnel.py).
+FP_PING_INTERVAL = 30.0
+FP_PING_TIMEOUT = 120.0
+
+# The relay closes an fp socket with "4408 Idle timeout" after an hour with no
+# message, and WebSocket ping frames do not count: a VNC viewer left open on a
+# static screen sends nothing. The relay's receive loop accepts and ignores any
+# JSON frame whose type does not start with "fp_" and resets its idle timer on
+# any frame, so this keepalive keeps the session open with no server change.
+FP_KEEPALIVE_INTERVAL = 300.0
+
 
 def parse_target(target: str) -> tuple[str, int]:
     """Parse ``host:port``; a bare port means loopback on the agent.
@@ -325,7 +340,12 @@ async def _run(
     async with server:
         while True:
             try:
-                async with websockets.connect(uri, max_size=WS_MAX_MESSAGE_SIZE) as ws:
+                async with websockets.connect(
+                    uri,
+                    max_size=WS_MAX_MESSAGE_SIZE,
+                    ping_interval=FP_PING_INTERVAL,
+                    ping_timeout=FP_PING_TIMEOUT,
+                ) as ws:
                     await ws.send(
                         FpHello(
                             api_key=api_key, agent=agent, client_version=__version__
@@ -381,7 +401,7 @@ async def _run(
                     last_notice = None
                     last_retry_delay = None
 
-                    await _read_loop(ws, client)
+                    await _serve_connection(ws, client)
 
                 # A clean close still means the session ended; reconnect.
                 notice("Connection closed by the relay")
@@ -565,6 +585,45 @@ async def _read_loop(ws: websockets.ClientConnection, client: FpLocalClient) -> 
             continue
         if isinstance(msg, dict):
             await client.handle(msg)
+
+
+async def _serve_connection(ws: websockets.ClientConnection, client: FpLocalClient) -> None:
+    """Run one connected session until the relay or the keepalive ends it.
+
+    The keepalive is tied to this connection: whichever half stops first, the
+    other is cancelled. An exception from either propagates, so a send that
+    fails is reported as a lost connection exactly like the other send paths.
+    """
+    keepalive = asyncio.create_task(_keepalive(ws, FP_KEEPALIVE_INTERVAL))
+    reader = asyncio.create_task(_read_loop(ws, client))
+    try:
+        done, _ = await asyncio.wait({reader, keepalive}, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    finally:
+        for task in (reader, keepalive):
+            task.cancel()
+        for task in (reader, keepalive):
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+
+
+async def _keepalive(ws: websockets.ClientConnection, interval: float) -> None:
+    """Send a JSON frame on an interval so the relay's idle timer stays reset.
+
+    A forward can be quiet — a VNC viewer left open on a static screen sends
+    nothing — and the relay closes a socket it has not heard from in an hour.
+    The frame's type must not start with ``fp_``: the relay forwards those to
+    the agent and ignores the rest. A send that fails means the relay is gone,
+    so it propagates as a lost connection.
+    """
+    while True:
+        # Wait on an event that never fires rather than sleeping: the reconnect
+        # tests patch asyncio.sleep to skip their backoff, and a patched sleep
+        # that returns without yielding would turn this into a busy loop.
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(asyncio.Event().wait(), timeout=interval)
+        await ws.send(json.dumps({"type": "keepalive"}))
 
 
 @click.command(

@@ -403,13 +403,23 @@ class FpLocalClient:
         self._streams[stream_id] = _Stream(reader=reader, writer=writer)
         ready = asyncio.Event()
         self._ready[stream_id] = ready
-        await self.send(
-            FpOpen(
-                stream_id=stream_id,
-                target_host=self.target_host,
-                target_port=self.target_port,
-            ).model_dump_json()
-        )
+        try:
+            await self.send(
+                FpOpen(
+                    stream_id=stream_id,
+                    target_host=self.target_host,
+                    target_port=self.target_port,
+                ).model_dump_json()
+            )
+        except Exception as exc:  # noqa: BLE001 — no exception may escape _on_client
+            # The relay socket died between the ``connected`` check and this
+            # send, so nothing will carry the open. Reraised, this reaches
+            # asyncio's client_connected_cb and prints a traceback; left
+            # registered, the stream and its ready event leak and the local
+            # socket is never closed. Drop both and return quietly.
+            logger.debug("Firepuncher open failed: %s", exc)
+            await self._drop(stream_id)
+            return
 
         try:
             await asyncio.wait_for(ready.wait(), timeout=self.ready_timeout)
