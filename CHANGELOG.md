@@ -2,10 +2,6 @@
 
 ## v2612.5 — 2026-12-14
 
-<!-- TODO: Fill in release notes before merging -->
-
-## Unreleased
-
 ### Fixed
 
 - `hle fp` no longer drops busy forwards (such as VNC) on a too-short
