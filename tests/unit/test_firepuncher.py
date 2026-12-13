@@ -452,6 +452,74 @@ class TestReconnectPacing:
             )
 
 
+class TestRelayKeepalive:
+    """Busy forwards must not be dropped and quiet ones must not be closed.
+
+    Reported from a real VNC forward: the library's default 20s ping timeout
+    dropped a healthy busy connection ("keepalive ping timeout"), and the relay
+    closed a quiet one after an hour ("Idle timeout").
+    """
+
+    async def test_connect_uses_the_relaxed_ping_settings(self, monkeypatch):
+        from websockets.exceptions import ConnectionClosedError
+        from websockets.frames import Close
+
+        from hle_client import fp_cmd
+
+        captured: dict = {}
+
+        def fake_connect(uri, **kw):
+            captured.update(kw)
+            # A fatal close ends the retry loop without a sleep, so the settings
+            # actually handed to the socket are the ones worth asserting.
+            return _ScriptedWS(
+                {"type": "fp_welcome", "agent_public_id": "abc-123", "allowed": []},
+                then=ConnectionClosedError(Close(4001, "rejected"), None),
+            )
+
+        monkeypatch.setattr(fp_cmd.websockets, "connect", fake_connect)
+
+        with pytest.raises(HleError):
+            await fp_cmd._run(
+                api_key="hle_x",
+                agent="rpi",
+                forward=fp_cmd.Forward(
+                    target_host="localhost",
+                    target_port=22,
+                    bind_host="127.0.0.1",
+                    bind_port=0,
+                ),
+                relay_host="hle.world",
+                relay_port=443,
+            )
+
+        assert captured["ping_interval"] == fp_cmd.FP_PING_INTERVAL
+        assert captured["ping_timeout"] == fp_cmd.FP_PING_TIMEOUT
+
+    async def test_keepalive_sends_and_stops_when_the_connection_closes(self):
+        """The frame must not start with ``fp_`` or the relay forwards it."""
+        from websockets.exceptions import ConnectionClosedError
+
+        from hle_client import fp_cmd
+
+        sent: list[str] = []
+
+        class FakeWS:
+            async def send(self, raw: str) -> None:
+                sent.append(raw)
+                if len(sent) >= 2:
+                    raise ConnectionClosedError(None, None)
+
+        with pytest.raises(ConnectionClosedError):
+            await fp_cmd._keepalive(FakeWS(), interval=0.01)  # type: ignore[arg-type]
+
+        assert [json.loads(raw) for raw in sent] == [
+            {"type": "keepalive"},
+            {"type": "keepalive"},
+        ]
+        assert not sent[0].startswith('{"type": "fp')
+
+
 class TestForwardRule:
     def test_exact_host_and_port(self):
         rule = ForwardRule(host="localhost", port=22)
@@ -832,6 +900,45 @@ class TestLocalClient:
 
             writer.close()
             await client.close_all()
+
+    async def test_open_send_failure_leaks_nothing_and_raises_nothing(self):
+        """A relay that dies as a local client arrives must not print a traceback.
+
+        The open is sent after the stream is registered. When that send fails
+        the exception used to escape into asyncio's client_connected_cb, and the
+        registered stream, its ready event and the local socket were all left
+        behind. Nothing may escape; the stream and its socket are cleaned up.
+        """
+        from websockets.exceptions import ConnectionClosedError
+
+        class RecordingWriter:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def write(self, _data: bytes) -> None:
+                pass
+
+            async def drain(self) -> None:
+                pass
+
+            def close(self) -> None:
+                self.closed = True
+
+            async def wait_closed(self) -> None:
+                pass
+
+        async def send(_raw: str) -> None:
+            raise ConnectionClosedError(None, None)
+
+        client = FpLocalClient(send=send, target_host="localhost", target_port=22, connected=True)
+        writer = RecordingWriter()
+
+        # No exception escapes _on_client.
+        await client._on_client(_FakeReader(), writer)  # type: ignore[arg-type]
+
+        assert client._streams == {}
+        assert client._ready == {}
+        assert writer.closed
 
 
 class TestServerFirstBytes:

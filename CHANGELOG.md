@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `hle fp` no longer drops busy forwards (such as VNC) on a too-short
+  keepalive, keeps quiet sessions open past the relay's one-hour idle limit,
+  and no longer prints a traceback when a local connection arrives just as the
+  relay connection drops.
+
 ## v2612.4 — 2026-12-10
 
 ### Fixed
