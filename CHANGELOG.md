@@ -2,10 +2,6 @@
 
 ## v2612.6 — 2026-12-15
 
-<!-- TODO: Fill in release notes before merging -->
-
-## Unreleased
-
 ### Added
 
 - Opt-in live stats for local supervisors: set `HLE_AGENT_STATS_SOCKET` to a
