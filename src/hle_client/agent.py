@@ -26,7 +26,15 @@ from typing import TYPE_CHECKING, Any
 import websockets
 import websockets.exceptions
 
-from hle_client import __version__, agent_logs, agent_state, agent_update, config, k8s_targets
+from hle_client import (
+    __version__,
+    agent_logs,
+    agent_state,
+    agent_update,
+    config,
+    k8s_targets,
+    live_stats,
+)
 from hle_client.discovery import active_providers, scan_all
 from hle_client.firepuncher import FpAgentSide, metadata_allowed
 from hle_client.fragmenting import FragmentingConnection
@@ -545,6 +553,7 @@ class AgentClient:
         if self._state_connected:
             return
         self._state_connected = True
+        live_stats.stats.mark_connected()
         try:
             agent_state.write_connected(self._home, os.getpid())
         except OSError as exc:  # noqa: BLE001 — readiness is not load-bearing
@@ -555,6 +564,7 @@ class AgentClient:
         if not self._state_connected:
             return
         self._state_connected = False
+        live_stats.stats.mark_disconnected()
         try:
             # Only our own marker: during a handover the successor has already
             # written its own, which the incumbent closing must not remove.
@@ -655,6 +665,10 @@ class AgentClient:
             # run() starts over rather than compounding across the process life.
             self._registered = True
             self._mark_connected()
+            # The same values the "Agent registered" line below reports, for
+            # the opt-in live-stats socket.
+            live_stats.stats.public_id = welcome.agent_public_id
+            live_stats.stats.endpoints = len(welcome.endpoints)
             logger.info(
                 "Agent registered: public_id=%s endpoints=%d",
                 welcome.agent_public_id,
@@ -880,6 +894,18 @@ class AgentClient:
             with contextlib.suppress(TypeError, ValueError):
                 total += int(count)
         return total
+
+    def live_gauges(self) -> dict[str, int]:
+        """Live gauge values for the opt-in stats socket (see ``live_stats``).
+
+        ``ws_streams_active`` reuses the same count an update refusal checks;
+        ``fp_streams_active`` comes from the firepuncher's open streams.
+        """
+        fp = self._fp
+        return {
+            "ws_streams_active": self._active_ws_streams(),
+            "fp_streams_active": fp.active_streams if fp is not None else 0,
+        }
 
     @staticmethod
     def _load_manifest() -> dict[str, str] | None:
