@@ -4,6 +4,8 @@ The provider runs only inside the HA add-on, so these tests stand in a
 ``httpx.MockTransport`` for ``http://supervisor`` and never touch a real
 Supervisor. They pin the address choices: an ingress add-on's ``ingress_port``,
 otherwise the container-side TCP port from ``network`` (never the host mapping).
+A ``network`` port known not to be HTTP (SSH, MQTT, …) is labelled ``tcp://``,
+everything else ``http://``.
 """
 
 from __future__ import annotations
@@ -83,6 +85,36 @@ NODE_RED_INFO = {
     "name": "Node-RED",
     "version": "19.0.2",
     "network": {"1880/tcp": 1880},
+}
+
+# Terminal & SSH publishes only an SSH port: a firepuncher target, not a web UI.
+TERMINAL_SSH = {
+    "slug": "core_ssh",
+    "name": "Terminal & SSH",
+    "version": "9.15.0",
+    "state": "started",
+}
+TERMINAL_SSH_INFO = {
+    "slug": "core_ssh",
+    "name": "Terminal & SSH",
+    "version": "9.15.0",
+    "hostname": "core-ssh",
+    "network": {"22/tcp": 22},
+}
+
+# A plain web add-on with no ``webui`` template and no ingress.
+WEB_ADDON = {
+    "slug": "local_web",
+    "name": "Some Web App",
+    "version": "1.0.0",
+    "state": "started",
+}
+WEB_ADDON_INFO = {
+    "slug": "local_web",
+    "name": "Some Web App",
+    "version": "1.0.0",
+    "hostname": "local-web",
+    "network": {"8080/tcp": 8080},
 }
 
 
@@ -184,6 +216,8 @@ async def test_webui_template_port_wins_over_ingress(token):
     assert addon.name == "Jellyfin"
     assert addon.namespace == "addons"
     assert addon.labels == {"slug": JELLYFIN["slug"], "version": "10.9.11"}
+    # A webui declaration is always HTTP.
+    assert addon.app_protocol == "http"
 
 
 async def test_started_addon_with_only_a_network_port_uses_container_port(token):
@@ -191,9 +225,40 @@ async def test_started_addon_with_only_a_network_port_uses_container_port(token)
     services = await scan(supervisor)
 
     addon = services[1]
-    # First TCP key on the container side; the host mapping is not used.
-    assert addon.address == "http://core-mosquitto:1883"
+    # First TCP key on the container side; the host mapping is not used. MQTT's
+    # 1883 is a raw TCP service, so it must not be labelled HTTP.
+    assert addon.address == "tcp://core-mosquitto:1883"
     assert addon.ports == [1883]
+    assert addon.app_protocol == "tcp"
+
+
+async def test_network_port_22_is_listed_as_tcp(token):
+    # Terminal & SSH exposes only port 22: a valid firepuncher forward, not a
+    # broken HTTP tunnel.
+    supervisor = Supervisor(addons=[TERMINAL_SSH], infos={TERMINAL_SSH["slug"]: TERMINAL_SSH_INFO})
+    addon = (await scan(supervisor))[1]
+
+    assert addon.address == "tcp://core-ssh:22"
+    assert addon.ports == [22]
+    assert addon.app_protocol == "tcp"
+
+
+async def test_network_port_8080_is_listed_as_http(token):
+    # An unknown network port is most often a web UI, so it stays HTTP.
+    supervisor = Supervisor(addons=[WEB_ADDON], infos={WEB_ADDON["slug"]: WEB_ADDON_INFO})
+    addon = (await scan(supervisor))[1]
+
+    assert addon.address == "http://local-web:8080"
+    assert addon.ports == [8080]
+    assert addon.app_protocol == "http"
+
+
+async def test_ingress_port_is_listed_as_http(token):
+    supervisor = Supervisor(addons=[INGRESS_ONLY], infos={INGRESS_ONLY["slug"]: INGRESS_ONLY_INFO})
+    addon = (await scan(supervisor))[1]
+
+    assert addon.address == "http://core-ingress-only:8099"
+    assert addon.app_protocol == "http"
 
 
 async def test_missing_hostname_falls_back_to_the_slug(token):

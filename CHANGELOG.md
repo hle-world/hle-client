@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Home Assistant add-on discovery no longer labels non-HTTP add-on ports as
+  `http://` (Terminal & SSH's 22, Mosquitto's 1883): a `network` port known not
+  to be web is reported as `tcp://` with `app_protocol="tcp"`, so the dashboard
+  offers a firepuncher forward instead of a broken HTTP tunnel (#318).
+
 ## v2612.5 — 2026-12-14
 
 ### Fixed

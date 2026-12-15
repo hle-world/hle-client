@@ -43,6 +43,13 @@ CORE_PORT = 8123
 
 ADDONS_NAMESPACE = "addons"
 
+# Container-side ports that are known not to speak HTTP. When an add-on's only
+# surface is a ``network`` port from this set (no ``webui``, no ingress), it is
+# reported as a raw TCP target instead of an ``http://`` one: an SSH or MQTT
+# port is a valid firepuncher forward, and calling it HTTP would expose a
+# broken tunnel. Unknown ports stay HTTP — most are web UIs.
+_NON_HTTP_PORTS = frozenset({22, 53, 139, 445, 1883, 3306, 5432, 6379, 8883})
+
 
 class HomeAssistantProvider:
     """Lists Home Assistant and the add-ons running under its Supervisor."""
@@ -184,24 +191,35 @@ def _addon_service(addon: dict[str, Any], info: dict[str, Any]) -> DiscoveredSer
     if not slug:
         return None
 
-    port = _web_port(info)
-    if port is None:
+    located = _web_port(info)
+    if located is None:
         return None
+    port, source = located
 
     # In-network name: what another add-on/agent resolves. The fallback mirrors
     # the add-on hostname convention (an underscore slug becomes dash-separated).
     hostname = str(info.get("hostname") or slug.replace("_", "-"))
     version = info.get("version") or addon.get("version") or ""
 
+    # A ``network`` port known not to be HTTP (SSH, MQTT, a database) is a raw
+    # TCP target, not a web UI. ``webui`` and ingress ports, and every unknown
+    # ``network`` port, keep the HTTP label.
+    if source == "network" and port in _NON_HTTP_PORTS:
+        address = f"tcp://{hostname}:{port}"
+        app_protocol = "tcp"
+    else:
+        address = f"http://{hostname}:{port}"
+        app_protocol = "http"
+
     return DiscoveredService(
         provider=HomeAssistantProvider.name,
         id=slug,
         name=str(info.get("name") or addon.get("name") or slug),
-        address=f"http://{hostname}:{port}",
+        address=address,
         ports=[port],
         namespace=ADDONS_NAMESPACE,
         labels={"slug": slug, "version": str(version)},
-        app_protocol="http",
+        app_protocol=app_protocol,
     )
 
 
@@ -209,8 +227,12 @@ _WEBUI_PORT_RE = re.compile(r"\[PORT:(\d+)\]")
 _WEBUI_LITERAL_PORT_RE = re.compile(r"^[a-z]+://[^/:]+:(\d+)", re.IGNORECASE)
 
 
-def _web_port(info: dict[str, Any]) -> int | None:
-    """The container-side port the add-on serves its web UI on.
+def _web_port(info: dict[str, Any]) -> tuple[int, str] | None:
+    """The container-side port the add-on serves on, and where it came from.
+
+    Returns ``(port, source)`` where ``source`` is ``"webui"``, ``"network"`` or
+    ``"ingress"``. The caller only treats the ``network`` source specially: a
+    port found there may be a non-HTTP service.
 
     Preference order:
     1. ``webui``: the add-on's own declaration of its UI, as a template such as
@@ -225,14 +247,14 @@ def _web_port(info: dict[str, Any]) -> int | None:
     if isinstance(webui, str) and webui:
         match = _WEBUI_PORT_RE.search(webui) or _WEBUI_LITERAL_PORT_RE.match(webui)
         if match:
-            return int(match.group(1))
+            return int(match.group(1)), "webui"
     port = _first_tcp_port(info.get("network"))
     if port is not None:
-        return port
+        return port, "network"
     if info.get("ingress"):
         ingress_port = info.get("ingress_port")
         if isinstance(ingress_port, int) and not isinstance(ingress_port, bool):
-            return ingress_port
+            return ingress_port, "ingress"
     return None
 
 
