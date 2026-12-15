@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+- Opt-in live stats for local supervisors: set `HLE_AGENT_STATS_SOCKET` to a
+  path and `hle agent run` serves `GET /stats` on that private Unix socket
+  (mode 0600). It returns version, connection state, requests, 5xx responses,
+  bytes in and out, and active WebSocket and Firepuncher streams. Counters live
+  in memory only; nothing is written to disk or sent anywhere. The Home
+  Assistant add-on uses it for its live activity panel (#319).
+
 ### Fixed
 
 - Home Assistant add-on discovery no longer labels non-HTTP add-on ports as

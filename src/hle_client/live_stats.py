@@ -203,9 +203,7 @@ class StatsServer:
         gauges = self._gauges() if self._gauges is not None else None
         return json.dumps(self._stats.snapshot(gauges)).encode("utf-8")
 
-    async def _handle(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-    ) -> None:
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             await asyncio.wait_for(self._serve_one(reader, writer), _READ_TIMEOUT)
         except TimeoutError:
@@ -217,9 +215,7 @@ class StatsServer:
             with contextlib.suppress(Exception):
                 await writer.wait_closed()
 
-    async def _serve_one(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-    ) -> None:
+    async def _serve_one(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         request_line = await reader.readline()
         # Drain the headers so the client's write completes before we reply and
         # close; a GET has no body, so the request line is all we act on.

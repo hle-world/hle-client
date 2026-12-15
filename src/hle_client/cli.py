@@ -852,7 +852,10 @@ def run(
     try:
         shutdown.run(
             live_stats.run_with_optional_socket(
-                live_stats.socket_path_from_env(), client.run(), gauges=client.live_gauges
+                live_stats.socket_path_from_env(),
+                client.run(),
+                # Optional: a substitute client (tests, embedders) may not offer gauges.
+                gauges=getattr(client, "live_gauges", None),
             )
         )
     except KeyboardInterrupt:

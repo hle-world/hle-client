@@ -17,6 +17,24 @@ from hle_common.models import ProxiedHttpRequest
 from hle_common.protocol import MessageType, ProtocolMessage
 
 
+@pytest.fixture
+def sock_dir():
+    """A short directory for Unix sockets.
+
+    AF_UNIX paths are capped (~104 bytes on macOS), and pytest's ``tmp_path``
+    under the per-user temp folder can exceed that.
+    """
+    import shutil
+    import tempfile
+    from pathlib import Path
+
+    path = Path(tempfile.mkdtemp(prefix="hls-", dir="/tmp"))
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
 @pytest.fixture(autouse=True)
 def _fresh_stats(monkeypatch: pytest.MonkeyPatch) -> None:
     """Give every test its own process-wide counters."""
@@ -105,11 +123,9 @@ class TestCounters:
 
 
 class TestStatsServer:
-    async def test_answers_stats_and_404(self, tmp_path):
-        path = str(tmp_path / "stats.sock")
-        server = live_stats.StatsServer(
-            path, stats_obj=LiveStats(public_id="abc", endpoints=3)
-        )
+    async def test_answers_stats_and_404(self, sock_dir):
+        path = str(sock_dir / "stats.sock")
+        server = live_stats.StatsServer(path, stats_obj=LiveStats(public_id="abc", endpoints=3))
         await server.start()
         try:
             head, body = await self._get(path, "/stats")
@@ -126,8 +142,8 @@ class TestStatsServer:
         finally:
             await server.close()
 
-    async def test_socket_is_private_and_removed_on_close(self, tmp_path):
-        path = tmp_path / "stats.sock"
+    async def test_socket_is_private_and_removed_on_close(self, sock_dir):
+        path = sock_dir / "stats.sock"
         server = live_stats.StatsServer(str(path))
         await server.start()
         try:
@@ -138,8 +154,8 @@ class TestStatsServer:
             await server.close()
         assert not path.exists()
 
-    async def test_stale_socket_file_is_replaced(self, tmp_path):
-        path = tmp_path / "stats.sock"
+    async def test_stale_socket_file_is_replaced(self, sock_dir):
+        path = sock_dir / "stats.sock"
         path.write_bytes(b"stale socket placeholder")
         assert not stat.S_ISSOCK(path.stat().st_mode)
 
