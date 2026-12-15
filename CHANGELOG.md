@@ -1,5 +1,9 @@
 # Changelog
 
+## v2612.6 — 2026-12-15
+
+<!-- TODO: Fill in release notes before merging -->
+
 ## Unreleased
 
 ### Added
