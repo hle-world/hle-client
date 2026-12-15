@@ -26,6 +26,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from hle_client import live_stats
 from hle_client.netinfo import describe_local_networks, is_local
 from hle_common.fp_protocol import (
     FP_MAX_CHUNK,
@@ -163,6 +164,11 @@ class FpAgentSide:
         for sid in list(self._streams):
             await self._close_stream(sid, notify=False)
 
+    @property
+    def active_streams(self) -> int:
+        """Firepuncher streams currently forwarded; read by live stats."""
+        return len(self._streams)
+
     # -- individual frames ---------------------------------------------------
 
     def _target_allowed(self, host: str, port: int) -> bool:
@@ -272,6 +278,7 @@ class FpAgentSide:
 
         stream = _Stream(reader=reader, writer=writer)
         self._streams[msg.stream_id] = stream
+        live_stats.stats.fp_streams_opened += 1
         await self.send(FpReady(stream_id=msg.stream_id).model_dump_json())
         stream.pump = asyncio.create_task(self._pump(msg.stream_id, reader))
         logger.info(

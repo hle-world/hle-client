@@ -23,7 +23,7 @@ import websockets
 import websockets.asyncio.client
 import websockets.exceptions
 
-from hle_client import __version__, agent_logs
+from hle_client import __version__, agent_logs, live_stats
 from hle_client import config as hle_config
 from hle_client.chunk_budget import (
     CHUNK_BUDGET_ENV,
@@ -1363,6 +1363,7 @@ class Tunnel:
             stream.queue.put_nowait(None)
             return
         stream.received += len(data)
+        live_stats.stats.add_bytes_in(len(data))
         stream.queue.put_nowait(data)
 
     def _handle_request_body_end(self, msg: ProtocolMessage) -> None:
@@ -1497,6 +1498,9 @@ class Tunnel:
     ) -> None:
         """Forward HTTP request using chunked streaming response."""
         req = ProxiedHttpRequest.model_validate(msg.payload)
+        # One proxied request, counted before the upstream is dialled so an
+        # aborted upload still shows up. See hle_client.live_stats.
+        live_stats.stats.http_requests += 1
 
         # Register this task so the server can cancel it via HTTP_REQUEST_CANCEL.
         current = asyncio.current_task()
@@ -1508,6 +1512,8 @@ class Tunnel:
             body = self._streamed_body(ws, req.request_id)
         else:
             body = base64.b64decode(req.body) if req.body is not None else None
+            if body is not None:
+                live_stats.stats.add_bytes_in(len(body))
 
         chunk_index = 0
         total_bytes = 0
@@ -1566,6 +1572,8 @@ class Tunnel:
                     if status_code is not None:
                         # First yield: send START. Strip + report any synthetic
                         # upstream-error marker before it reaches the browser.
+                        if status_code >= 500:
+                            live_stats.stats.http_5xx += 1
                         headers_out = resp_headers or {}
                         reason = self._pop_upstream_error(headers_out)
                         if reason is not None:
@@ -1600,6 +1608,7 @@ class Tunnel:
                         )
                         frame = chunk_msg.model_dump_json()
                         total_bytes += len(chunk)
+                        live_stats.stats.add_bytes_out(len(chunk))
                         del encoded, ch, chunk_msg, chunk
                         await ws.send(frame)
                         chunk_index += 1
@@ -1977,6 +1986,7 @@ class Tunnel:
             "last_out_monotonic": None,
         }
         logger.info("WS stream opened: stream_id=%s -> %s", stream_id, local_ws_url)
+        live_stats.stats.ws_streams_opened += 1
         self._emit_diagnostic(
             "ws.open",
             stream_id=stream_id,
@@ -2020,6 +2030,7 @@ class Tunnel:
                     stats["frames_in"] += 1
                     stats["bytes_in"] += size
                     stats["last_in_monotonic"] = time.monotonic()
+                live_stats.stats.add_bytes_in(size)
 
                 frame_payload = WsStreamFrame(
                     stream_id=stream_id,
@@ -2129,6 +2140,7 @@ class Tunnel:
                 stats["frames_out"] += 1
                 stats["bytes_out"] += size
                 stats["last_out_monotonic"] = time.monotonic()
+            live_stats.stats.add_bytes_out(size)
         except websockets.exceptions.ConnectionClosed:
             logger.info("Local WS already closed for stream_id=%s", frame.stream_id)
             async with self._ws_streams_lock:

@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 
 import click
 
-from hle_client import __version__, config, notices, plugins, shutdown
+from hle_client import __version__, config, live_stats, notices, plugins, shutdown
 from hle_client.agent import AgentClient
 from hle_client.aliases import AliasedGroup, RootGroup
 from hle_client.config_cmd import config as config_group
@@ -850,7 +850,14 @@ def run(
         human.print(f"[green]Agent running[/green] — control: {client.control_uri}")
         human.print(f"[dim]Manage endpoints from {server_url()}/dashboard. Ctrl+C to stop.[/dim]")
     try:
-        shutdown.run(client.run())
+        shutdown.run(
+            live_stats.run_with_optional_socket(
+                live_stats.socket_path_from_env(),
+                client.run(),
+                # Optional: a substitute client (tests, embedders) may not offer gauges.
+                gauges=getattr(client, "live_gauges", None),
+            )
+        )
     except KeyboardInterrupt:
         human.print("\n[yellow]Agent stopped.[/yellow]")
         return

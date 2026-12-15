@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Opt-in live stats for local supervisors: set `HLE_AGENT_STATS_SOCKET` to a
+  path and `hle agent run` serves `GET /stats` on that private Unix socket
+  (mode 0600). It returns version, connection state, requests, 5xx responses,
+  bytes in and out, and active WebSocket and Firepuncher streams. Counters live
+  in memory only; nothing is written to disk or sent anywhere. The Home
+  Assistant add-on uses it for its live activity panel (#319).
+
+### Fixed
+
+- Home Assistant add-on discovery no longer labels non-HTTP add-on ports as
+  `http://` (Terminal & SSH's 22, Mosquitto's 1883): a `network` port known not
+  to be web is reported as `tcp://` with `app_protocol="tcp"`, so the dashboard
+  offers a firepuncher forward instead of a broken HTTP tunnel (#318).
+
 ## v2612.5 — 2026-12-14
 
 ### Fixed
